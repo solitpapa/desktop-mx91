@@ -53,6 +53,7 @@ type Report struct {
  Groups []Group `json:"groups"`
  Errors []string `json:"errors"`
  Count int `json:"count"`
+ IgnoredAppleDouble int `json:"ignoredAppleDouble"`
 }
 type Job struct {
  Roots []string `json:"roots"`
@@ -235,6 +236,19 @@ type ScanProgress struct {
 }
 type scanItem struct{path,root string}
 func scan(roots []string,decoder string)Report{return scanWithProgress(roots,decoder,nil)}
+// Only ignore confirmed AppleDouble sidecars, not ordinary hidden audio.
+// A matching filename alone is insufficient to silently discard a file.
+func appleDoubleSidecar(p string)bool{
+ if !strings.HasPrefix(filepath.Base(p),"._"){return false}
+ st,e:=os.Lstat(p);if e!=nil||!st.Mode().IsRegular(){return false}
+ f,e:=os.Open(p);if e!=nil{return false};defer f.Close()
+ opened,e:=f.Stat();if e!=nil||!os.SameFile(st,opened){return false}
+ var header [26]byte
+ if _,e=io.ReadFull(f,header[:]);e!=nil{return false}
+ if binary.BigEndian.Uint32(header[:4])!=0x00051607{return false}
+ version:=binary.BigEndian.Uint32(header[4:8])
+ return version==0x00010000||version==0x00020000
+}
 func scanWithProgress(roots []string,decoder string,notify func(ScanProgress))Report{
  if notify==nil{notify=func(ScanProgress){}}
  r:=Report{Groups:[]Group{},Errors:[]string{}};ts:=[]Track{};seen:=map[string]bool{}
@@ -245,7 +259,9 @@ func scanWithProgress(roots []string,decoder string,notify func(ScanProgress))Re
   e=filepath.WalkDir(root,func(p string,d os.DirEntry,e error)error{
    if e!=nil{r.Errors=append(r.Errors,p+": "+e.Error());return nil}
    if d.Type()&os.ModeSymlink!=0||d.IsDir()||!strings.EqualFold(filepath.Ext(p),".flac")||seen[p]{return nil}
-   seen[p]=true;items=append(items,scanItem{p,root})
+   seen[p]=true
+   if appleDoubleSidecar(p){r.IgnoredAppleDouble++;return nil}
+   items=append(items,scanItem{p,root})
    notify(ScanProgress{Phase:"discover",Done:len(items),Current:p})
    return nil
   });if e!=nil{r.Errors=append(r.Errors,e.Error())}

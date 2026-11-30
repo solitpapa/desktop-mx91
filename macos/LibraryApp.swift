@@ -45,7 +45,7 @@ extension Group {
         return .duplicates
     }
 }
-struct Report: Codable, Sendable { let groups: [Group], errors: [String], count: Int }
+struct Report: Codable, Sendable { let groups: [Group], errors: [String], count: Int, ignoredAppleDouble: Int }
 struct Job: Codable, Sendable { let roots: [String], destination: String, tracks: [Track] }
 struct EngineError: LocalizedError { let message: String; var errorDescription: String? { message } }
 struct ScanProgress: Codable, Sendable {
@@ -203,7 +203,7 @@ func verifyCopyGate() throws {
                 scanID=nil
                 scanProgress=ScanProgress(phase:"complete",done:r.count,total:r.count,current:"")
                 report=r;selection=Set(r.groups.compactMap{$0.recommended});selectedGroup=r.groups.first?.id
-                status="Przeskanowano \(r.count) plików; grupy: \(r.groups.count); błędy: \(r.errors.count); ręczna kontrola: \(r.groups.filter{$0.kind == "review"}.count)."
+                status="Przeskanowano \(r.count) plików; grupy: \(r.groups.count); błędy: \(r.errors.count); ręczna kontrola: \(r.groups.filter{$0.kind == "review"}.count). Pominięte techniczne AppleDouble: \(r.ignoredAppleDouble)."
             } catch {scanID=nil;scanProgress=nil;status=error.localizedDescription}
             busy=false
         }
@@ -279,7 +279,7 @@ func verifyCopyGate() throws {
     }
     var body: some View {
         VStack(alignment:.leading,spacing:12){
-            HStack {Text("FLAC Library Manager").font(.title2.bold());Spacer();Text("R7 • TEST • Copy only").foregroundStyle(.secondary)}
+            HStack {Text("FLAC Library Manager").font(.title2.bold());Spacer();Text("R8 • TEST • Copy only").foregroundStyle(.secondary)}
             HStack(alignment:.top){
                 VStack(alignment:.leading){
                     Text("Źródła (tylko odczyt)").font(.headline)
@@ -367,7 +367,7 @@ func verifyCopyGate() throws {
                                         Text(t.artist+" – "+t.title).font(.headline)
                                     }.disabled(t.integrity != "verified" || m.busy)
                                     if g.recommended == t.path {
-                                        Text("Rekomendowana kopia • \(g.kind == "exact" ? "identyczne PCM, ranking metadanych i okładki" : g.kind == "quality" ? "porównanie próbek i głębi bitowej" : g.kind == "full" ? "potwierdzony fragment PCM" : "brak dopasowania w R7")").font(.caption).foregroundStyle(.green)
+                                        Text("Rekomendowana kopia • \(g.kind == "exact" ? "identyczne PCM, ranking metadanych i okładki" : g.kind == "quality" ? "porównanie próbek i głębi bitowej" : g.kind == "full" ? "potwierdzony fragment PCM" : "brak dopasowania w R8")").font(.caption).foregroundStyle(.green)
                                     }
                                     Text("Punktacja metadanych: \(t.metadataScore)/11").font(.caption).foregroundStyle(.secondary)
                                     HStack(alignment:.top,spacing:10){
@@ -435,7 +435,7 @@ func verifyCopyGate() throws {
                 Text(m.status).font(.caption).textSelection(.enabled)
                 if let r=m.report,!r.errors.isEmpty{DisclosureGroup("Błędy skanowania"){ForEach(Array(r.errors.enumerated()),id:\.offset){_,e in Text(e).font(.caption)}}}
             }.frame(maxHeight:90)
-            Text("R7: PCM, tagi, ISRC, porównanie głębi bitowej i dokładnych fragmentów brzegowych. Pozostałe przypadki: decyzja ręczna.").font(.caption).foregroundStyle(.secondary)
+            Text("R8: PCM, tagi, ISRC, porównanie głębi bitowej i dokładnych fragmentów brzegowych. Pozostałe przypadki: decyzja ręczna.").font(.caption).foregroundStyle(.secondary)
         }.padding(16).frame(minWidth:900,minHeight:580).confirmationDialog("Kopiowanie do MASTER",isPresented:$confirm){
             if m.omittedGroups > 0 || (m.report?.errors.count ?? 0)>0 {
                 Button("Kopiuj mimo pominiętych grup lub błędów"){m.copy()}
