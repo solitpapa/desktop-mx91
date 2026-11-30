@@ -8,6 +8,7 @@ struct Track: Codable, Identifiable, Sendable {
     let rate: Int, bits: Int, channels: Int, samples: UInt64, seconds: Double, bitrate: Double, pcmRate: Int
     let md5: String, audioSHA: String, pcmSHA: String, fileSHA: String
     let tags: [String: [String]], cover: Bool, coverWidth: UInt32, coverHeight: UInt32, lyrics: Bool, integrity: String
+    var filename:String {URL(fileURLWithPath:path).lastPathComponent}
     var title: String { tags["TITLE"]?.first ?? URL(fileURLWithPath:path).lastPathComponent }
     var artist: String { tags["ARTIST"]?.joined(separator:", ") ?? "" }
     var displayTitle: String {
@@ -245,7 +246,20 @@ func verifyCopyGate() throws {
 }
 @MainActor struct LibraryView: View {
     @StateObject var m=Model(); @State private var confirm=false
-    @State private var spectrumRequest:SpectrumRequest?
+    @StateObject private var comparison=ComparisonWindow()
+    @AppStorage("showArtworks") private var showArtworks=true
+    func openComparison(_ group:Group,initial:String?){
+        let request=SpectrumRequest(tracks:group.tracks,roots:m.roots,initial:initial,chosen:m.selection,showArt:showArtworks)
+        comparison.present(request){path,displayed in
+            guard !m.busy,let live=m.report?.groups.first(where:{$0.id==group.id}),
+                  live.tracks.map(\.fileSHA)==group.tracks.map(\.fileSHA),
+                  live.tracks.map(\.path)==group.tracks.map(\.path),
+                  let chosen=live.tracks.first(where:{$0.path==path&&$0.integrity=="verified"}) else{return false}
+            for p in displayed{m.selection.remove(p)}
+            m.select(chosen,in:live,value:true)
+            return true
+        }
+    }
     @AppStorage("showReview") private var showReview=true
     @AppStorage("showDuplicates") private var showDuplicates=true
     @AppStorage("showUnique") private var showUnique=false
@@ -265,7 +279,7 @@ func verifyCopyGate() throws {
     }
     var body: some View {
         VStack(alignment:.leading,spacing:12){
-            HStack {Text("FLAC Library Manager").font(.title2.bold());Spacer();Text("R5 • TEST • Copy only").foregroundStyle(.secondary)}
+            HStack {Text("FLAC Library Manager").font(.title2.bold());Spacer();Text("R6 • TEST • Copy only").foregroundStyle(.secondary)}
             HStack(alignment:.top){
                 VStack(alignment:.leading){
                     Text("Źródła (tylko odczyt)").font(.headline)
@@ -284,6 +298,7 @@ func verifyCopyGate() throws {
                 Button("Skanuj"){m.scan()}.disabled(m.busy || m.roots.isEmpty)
                 TextField("Filtruj nagrania",text:$m.filter)
                 Toggle("Do weryfikacji",isOn:$m.reviewsOnly)
+                Toggle("Artworki",isOn:$showArtworks)
                 Spacer();Text("Wybrano: \(m.selection.count) • pominięte grupy: \(m.omittedGroups)")
                 Button("Kopiuj do MASTER…"){confirm=true}.disabled(m.busy || m.destination.isEmpty || m.selection.isEmpty)
             }
@@ -300,9 +315,14 @@ func verifyCopyGate() throws {
                                 Section {
                                     if expanded(cat).wrappedValue || !m.filter.isEmpty {
                                         ForEach(entries){g in
-                                            VStack(alignment:.leading,spacing:2){
-                                                Text(g.tracks.first?.displayTitle ?? "").lineLimit(2)
-                                                Text("\(g.tracks.count) • \(g.kind) • \(g.tracks.filter{m.selection.contains($0.path)}.count) wybrano").font(.caption).foregroundStyle(.secondary)
+                                            HStack(spacing:8){
+                                                if showArtworks,let t=g.tracks.first(where:{m.selection.contains($0.path)}) ?? g.tracks.first {
+                                                    ArtworkBitmap(track:t,roots:m.roots,side:36)
+                                                }
+                                                VStack(alignment:.leading,spacing:2){
+                                                    Text(g.tracks.first?.displayTitle ?? "").lineLimit(2)
+                                                    Text("\(g.tracks.count) • \(g.kind) • \(g.tracks.filter{m.selection.contains($0.path)}.count) wybrano").font(.caption).foregroundStyle(.secondary)
+                                                }
                                             }.tag(g.id)
                                         }
                                     }
@@ -327,18 +347,26 @@ func verifyCopyGate() throws {
                             if g.category == .review {
                                 Button("Zatwierdź i przejdź dalej"){nextReview(after:g)}.disabled(m.busy || !g.tracks.contains{m.selection.contains($0.path)})
                             }
-                            Button("Porównaj widma…"){spectrumRequest=SpectrumRequest(tracks:g.tracks,roots:m.roots,initial:nil)}.disabled(m.busy || !g.tracks.contains{$0.integrity=="verified"})
+                            if g.tracks.filter({$0.integrity=="verified"}).count>=2 {
+                                Button("Porównaj widma i metadane…"){openComparison(g,initial:nil)}.disabled(m.busy)
+                            }
                             ForEach(g.tracks){t in
                                 VStack(alignment:.leading,spacing:4){
                                     Toggle(isOn:Binding(get:{m.selection.contains(t.path)},set:{m.select(t,in:g,value:$0)})){
                                         Text(t.artist+" – "+t.title).font(.headline)
                                     }.disabled(t.integrity != "verified" || m.busy)
                                     if g.recommended == t.path {
-                                        Text("Rekomendowana kopia • \(g.kind == "exact" ? "identyczne PCM, ranking metadanych i okładki" : g.kind == "quality" ? "porównanie próbek i głębi bitowej" : g.kind == "full" ? "potwierdzony fragment PCM" : "brak dopasowania w R5")").font(.caption).foregroundStyle(.green)
+                                        Text("Rekomendowana kopia • \(g.kind == "exact" ? "identyczne PCM, ranking metadanych i okładki" : g.kind == "quality" ? "porównanie próbek i głębi bitowej" : g.kind == "full" ? "potwierdzony fragment PCM" : "brak dopasowania w R6")").font(.caption).foregroundStyle(.green)
                                     }
                                     Text("Punktacja metadanych: \(t.metadataScore)/11").font(.caption).foregroundStyle(.secondary)
-                                    Text(t.path).font(.caption).textSelection(.enabled)
-                                    Button("Widmo…"){spectrumRequest=SpectrumRequest(tracks:g.tracks,roots:m.roots,initial:t.path)}.disabled(m.busy || t.integrity != "verified")
+                                    HStack(alignment:.top,spacing:10){
+                                        if showArtworks{ArtworkImage(track:t,roots:m.roots,side:76,details:false)}
+                                        VStack(alignment:.leading,spacing:5){
+                                            Text(t.filename).font(.title3.bold()).textSelection(.enabled).fixedSize(horizontal:false,vertical:true)
+                                            Text(t.path).font(.caption).foregroundStyle(.secondary).textSelection(.enabled).fixedSize(horizontal:false,vertical:true)
+                                        }.frame(maxWidth:.infinity,alignment:.leading)
+                                    }
+                                    Button("Widmo…"){openComparison(g,initial:t.path)}.disabled(m.busy || t.integrity != "verified")
                                     Text("\(t.duration) • \(t.bits) bit / \(t.rate) Hz • \(t.channels) ch • \(Int(t.bitrate)) kb/s • PCM \(t.pcmRate) kb/s")
                                     Text("\(ByteCountFormatter.string(fromByteCount:t.size,countStyle:.file)) • okładka: \(t.cover ? "\(t.coverWidth)×\(t.coverHeight) (deklarowane)" : "brak") • lyrics: \(t.lyrics ? "tak" : "nie") • \(t.integrity)")
                                     Text(t.md5.allSatisfy{$0 == "0"} ? "MD5: brak w pliku (dekodowanie + SHA-256 PCM)" : "MD5: zapisane w STREAMINFO").font(.caption).foregroundStyle(.secondary)
@@ -396,7 +424,7 @@ func verifyCopyGate() throws {
                 Text(m.status).font(.caption).textSelection(.enabled)
                 if let r=m.report,!r.errors.isEmpty{DisclosureGroup("Błędy skanowania"){ForEach(Array(r.errors.enumerated()),id:\.offset){_,e in Text(e).font(.caption)}}}
             }.frame(maxHeight:90)
-            Text("R5: PCM, tagi, ISRC, porównanie głębi bitowej i dokładnych fragmentów brzegowych. Pozostałe przypadki: decyzja ręczna.").font(.caption).foregroundStyle(.secondary)
+            Text("R6: PCM, tagi, ISRC, porównanie głębi bitowej i dokładnych fragmentów brzegowych. Pozostałe przypadki: decyzja ręczna.").font(.caption).foregroundStyle(.secondary)
         }.padding(16).frame(minWidth:900,minHeight:580).confirmationDialog("Kopiowanie do MASTER",isPresented:$confirm){
             if m.omittedGroups > 0 {
                 Button("Kopiuj mimo pominiętych grup"){m.copy()}
@@ -406,7 +434,7 @@ func verifyCopyGate() throws {
         } message:{
             Text("Wybrano \(m.selection.count) plików. Bez wyboru: \(m.omittedGroups) grup, w tym \(m.unresolvedGroups) wymagających decyzji. Błędy skanowania: \(m.report?.errors.count ?? 0). Źródła pozostaną nienaruszone.")
         }
-            .sheet(item:$spectrumRequest){request in SpectrogramView(request:request)}
+
     }
 }
 @main @MainActor struct LibraryApp: App {
@@ -423,6 +451,13 @@ func verifyCopyGate() throws {
                 guard r.count==2,r.errors.isEmpty,r.groups.count==1,r.groups[0].kind=="exact",let chosen=r.groups[0].tracks.first(where:{$0.path==r.groups[0].recommended}) else {throw EngineError(message:"Smoke scan failed")}
                 let spectra=try engine("spectrum",Job(roots:[args[2]],destination:"",tracks:r.groups[0].tracks),as:SpectrumResponse.self)
                 guard spectra.error.isEmpty,spectra.plots.count==2,spectra.plots[0].png==spectra.plots[1].png,NSImage(data:spectra.plots[0].png) != nil else {throw EngineError(message:"Spectrum smoke failed: "+spectra.error)}
+                let pair=SpectrumRequest(tracks:r.groups[0].tracks,roots:[args[2]],initial:nil,chosen:[],showArt:true)
+                let single=SpectrumRequest(tracks:r.groups[0].tracks,roots:[args[2]],initial:chosen.path,chosen:[],showArt:true)
+                guard initialSpectrumPaths(pair).count==2,initialSpectrumPaths(single)==[chosen.path] else{throw EngineError(message:"Single/pair routing regression")}
+                let image=try engine("artwork",Job(roots:[args[2]],destination:"",tracks:[chosen]),as:ArtworkResponse.self)
+                let thumb=try renderArtwork(image,pixels:96)
+                guard image.width==48,image.height==32,image.format=="png",let png=thumb.png,NSImage(data:png) != nil else{throw EngineError(message:"Artwork preview regression")}
+                print("Native artwork and comparison routing smoke PASS")
                 print("Native spectrogram smoke PASS")
                 let failures=try engine("copy",Job(roots:[args[2]],destination:args[3],tracks:[chosen]),as:[String].self)
                 guard failures.isEmpty else {throw EngineError(message:failures.joined(separator:"; "))}

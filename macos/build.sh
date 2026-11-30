@@ -40,7 +40,7 @@ mac="$app/Contents/MacOS"
 mkdir -p "$mac" "$app/Contents/Resources"
 cp "$verifier" "$mac/flac-verifier"
 CGO_ENABLED=0 GOOS=darwin GOARCH=arm64 go build -trimpath -buildvcs=false -o "$mac/flac-engine" .
-xcrun swiftc -swift-version 5 -parse-as-library -target arm64-apple-macos14.0 -O macos/LibraryApp.swift macos/SpectrogramView.swift -o "$mac/FLAC Library Manager"
+xcrun swiftc -swift-version 5 -parse-as-library -target arm64-apple-macos14.0 -O macos/LibraryApp.swift macos/SpectrogramView.swift macos/ArtworkView.swift -o "$mac/FLAC Library Manager"
 cat > "$app/Contents/Info.plist" <<'PLIST'
 <?xml version="1.0" encoding="UTF-8"?>
 <!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
@@ -50,8 +50,8 @@ cat > "$app/Contents/Info.plist" <<'PLIST'
 <key>CFBundleIdentifier</key><string>local.desktop.mx91.flaclibrary</string>
 <key>CFBundleExecutable</key><string>FLAC Library Manager</string>
 <key>CFBundlePackageType</key><string>APPL</string>
-<key>CFBundleShortVersionString</key><string>0.5.0</string>
-<key>CFBundleVersion</key><string>5</string>
+<key>CFBundleShortVersionString</key><string>0.6.0</string>
+<key>CFBundleVersion</key><string>6</string>
 <key>LSMinimumSystemVersion</key><string>14.0</string>
 <key>NSHighResolutionCapable</key><true/>
 </dict></plist>
@@ -77,14 +77,19 @@ codesign --force --sign - "$mac/flac-engine"
 codesign --force --sign - "$app"
 codesign --verify --deep --strict --verbose=2 "$app" 2>&1 | tee -a dist/binary-audit.txt
 mkdir -p "$work/synthetic" "$work/master"
-python3 - "$work/sample.wav" <<'PY'
+python3 - "$work/sample.wav" "$work/cover.png" <<'PY'
 import wave,struct,math,sys
 with wave.open(sys.argv[1],"wb") as w:
     w.setparams((1,2,44100,0,"NONE","not compressed"))
     w.writeframes(b"".join(struct.pack("<h",int(12000*math.sin(2*math.pi*523*i/44100))) for i in range(44100*3)))
+import zlib
+def chunk(t,d):
+    return struct.pack(">I",len(d))+t+d+struct.pack(">I",zlib.crc32(t+d)&0xffffffff)
+with open(sys.argv[2],"wb") as f:
+    f.write(b"\x89PNG\r\n\x1a\n"+chunk(b"IHDR",struct.pack(">IIBBBBB",48,32,8,2,0,0,0))+chunk(b"IDAT",zlib.compress((b"\x00"+b"\x20\x60\xa0"*48)*32))+chunk(b"IEND",b""))
 PY
-"$verifier" --silent -0 -T 'ARTIST=Fixture' -T 'TITLE=Smoke' -o "$work/synthetic/a.flac" "$work/sample.wav"
-"$verifier" --silent -8 -T 'ARTIST=Fixture' -T 'TITLE=Smoke' -o "$work/synthetic/b.flac" "$work/sample.wav"
+"$verifier" --silent -0 --picture="$work/cover.png" -T 'ARTIST=Fixture' -T 'TITLE=Smoke' -o "$work/synthetic/a.flac" "$work/sample.wav"
+"$verifier" --silent -8 --picture="$work/cover.png" -T 'ARTIST=Fixture' -T 'TITLE=Smoke' -o "$work/synthetic/b.flac" "$work/sample.wav"
 "$mac/FLAC Library Manager" --smoke-test "$work/synthetic" "$work/master" | tee dist/native-smoke.txt
 python3 - "$work" <<'PY'
 import pathlib,sys,hashlib
@@ -97,10 +102,10 @@ assert h(b[0]) in {h(f) for f in a}
 print("Copied FLAC is byte-identical to source.")
 PY
 # Always provide a verified macOS ZIP; image creation may fail on hosted runners.
-ditto -c -k --sequesterRsrc --keepParent "$app" dist/FLAC-Library-Manager-R5-arm64-TEST.zip
-unzip -tq dist/FLAC-Library-Manager-R5-arm64-TEST.zip
+ditto -c -k --sequesterRsrc --keepParent "$app" dist/FLAC-Library-Manager-R6-arm64-TEST.zip
+unzip -tq dist/FLAC-Library-Manager-R6-arm64-TEST.zip
 mkdir -p "$work/extracted" "$work/master2"
-ditto -x -k dist/FLAC-Library-Manager-R5-arm64-TEST.zip "$work/extracted"
+ditto -x -k dist/FLAC-Library-Manager-R6-arm64-TEST.zip "$work/extracted"
 unpacked="$work/extracted/FLAC Library Manager.app"
 test -d "$unpacked"
 codesign --verify --deep --strict --verbose=2 "$unpacked" 2>&1 | tee dist/archive-audit.txt
@@ -115,4 +120,4 @@ h=lambda f:hashlib.sha256(f.read_bytes()).digest()
 assert h(b[0]) in {h(f) for f in a}
 print("Verified archive extraction and byte-identical copy.")
 PY
-(cd dist && shasum -a 256 FLAC-Library-Manager-R5-arm64-TEST.zip > SHA256SUMS.txt)
+(cd dist && shasum -a 256 FLAC-Library-Manager-R6-arm64-TEST.zip > SHA256SUMS.txt)

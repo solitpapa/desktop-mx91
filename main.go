@@ -292,6 +292,6 @@ func main(){
  if len(os.Args)!=2{fmt.Fprintln(os.Stderr,"scan | copy");os.Exit(2)}
  decoder:="";self,e:=os.Executable();if e==nil{p:=filepath.Join(filepath.Dir(self),"flac-verifier");if s,e:=os.Lstat(p);e==nil&&s.Mode().IsRegular()&&s.Mode().Perm()&0111!=0{decoder=p}}
  var j Job;if e:=json.NewDecoder(io.LimitReader(os.Stdin,256<<20)).Decode(&j);e!=nil{fmt.Fprintln(os.Stderr,e);os.Exit(2)}
- enc:=json.NewEncoder(os.Stdout);switch os.Args[1]{case "scan":e=enc.Encode(scanWithProgress(j.Roots,decoder,scanReporter(os.Stderr)));case "copy":e=enc.Encode(copyJob(j,decoder));case "spectrum":e=enc.Encode(analyzeSpectra(j,decoder));default:e=errors.New("unknown action")}
+ enc:=json.NewEncoder(os.Stdout);switch os.Args[1]{case "scan":e=enc.Encode(scanWithProgress(j.Roots,decoder,scanReporter(os.Stderr)));case "copy":e=enc.Encode(copyJob(j,decoder));case "spectrum":e=enc.Encode(analyzeSpectra(j,decoder));case "artwork":e=enc.Encode(readArtwork(j));default:e=errors.New("unknown action")}
  if e!=nil{fmt.Fprintln(os.Stderr,e);os.Exit(1)}
 }
