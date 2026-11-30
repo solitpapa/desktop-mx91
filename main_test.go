@@ -57,3 +57,14 @@ func TestGroupScale(t *testing.T){
  gs:=group(ts);if len(gs)!=12500{t.Fatal(len(gs))};for _,g:=range gs{if g.Kind!="exact"||len(g.Tracks)!=2||g.Recommended==""{t.Fatal(g)}}
 }
 func FuzzMetadata(f *testing.F){f.Add([]byte{0,0,0,0,0,0,0,0});f.Add([]byte{255,255,255,255});f.Fuzz(func(t *testing.T,b []byte){if len(b)>100000{return};tr:=Track{Tags:map[string][]string{}};_=parseTags(b,&tr);_=parsePicture(b,&tr)})}
+
+func TestNoStoredMD5(t *testing.T){
+ root,dst:=t.TempDir(),t.TempDir();p:=fixture(t,root,"no-md5",2,5,"Song")
+ v,e:=os.ReadFile(p);if e!=nil{t.Fatal(e)};for i:=26;i<42;i++{v[i]=0}
+ if e=os.WriteFile(p,v,0600);e!=nil{t.Fatal(e)}
+ r:=scan([]string{root},decoder(t));if len(r.Errors)!=0||len(r.Groups)!=1{t.Fatal(r)}
+ tr:=r.Groups[0].Tracks[0];if tr.Integrity!="verified"||tr.PCMSHA==""||tr.MD5!=strings.Repeat("0",32){t.Fatal(tr)}
+ if e:=copyJob(Job{Roots:[]string{root},Destination:dst,Tracks:[]Track{tr}},decoder(t));len(e)!=0{t.Fatal(e)}
+ v[len(v)-15]^=255;if e=os.WriteFile(p,v,0600);e!=nil{t.Fatal(e)}
+ r=scan([]string{root},decoder(t));if r.Groups[0].Tracks[0].Integrity=="verified"{t.Fatal("corrupt file without MD5 accepted")}
+}
