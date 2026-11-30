@@ -24,6 +24,26 @@ struct Group: Codable, Identifiable, Sendable {
     var id: String { tracks.first?.path ?? "" }
     let tracks: [Track], kind: String, reason: String, recommended: String?
 }
+enum GroupCategory: String, CaseIterable, Identifiable {
+    case review, duplicates, unique, damaged
+    var id:String {rawValue}
+    var title:String {
+        switch self {
+        case .review: return "Wymagające decyzji"
+        case .duplicates: return "Automatycznie rozstrzygnięte duplikaty"
+        case .unique: return "Utwory bez duplikatów"
+        case .damaged: return "Uszkodzone lub niezweryfikowane"
+        }
+    }
+}
+extension Group {
+    var category:GroupCategory {
+        if !tracks.contains(where:{$0.integrity=="verified"}) {return .damaged}
+        if kind=="unique" {return .unique}
+        if kind=="review" {return .review}
+        return .duplicates
+    }
+}
 struct Report: Codable, Sendable { let groups: [Group], errors: [String], count: Int }
 struct Job: Codable, Sendable { let roots: [String], destination: String, tracks: [Track] }
 struct EngineError: LocalizedError { let message: String; var errorDescription: String? { message } }
@@ -153,18 +173,37 @@ func verifyCopyGate() throws {
             if !failures.isEmpty {status+="\n"+failures.joined(separator:"\n")}
         }
     }
+    var omittedGroups:Int {(report?.groups ?? []).filter{g in !g.tracks.contains{selection.contains($0.path)}}.count}
+    var unresolvedGroups:Int {(report?.groups ?? []).filter{g in g.category == .review && !g.tracks.contains{selection.contains($0.path)}}.count}
     var groups:[Group]{(report?.groups ?? []).filter{g in (!reviewsOnly || g.kind=="review") && (filter.isEmpty || g.tracks.contains{($0.displayTitle+" "+$0.artist+" "+$0.title+" "+$0.path).localizedCaseInsensitiveContains(filter)})}}
     func select(_ t:Track,in g:Group,value:Bool) {
-        if value {if g.kind=="exact" {for other in g.tracks {selection.remove(other.path)}};selection.insert(t.path)}
+        if value {if g.kind=="exact" || g.kind=="quality" {for other in g.tracks {selection.remove(other.path)}};selection.insert(t.path)}
         else {selection.remove(t.path)}
     }
 }
 @MainActor struct LibraryView: View {
     @StateObject var m=Model(); @State private var confirm=false
     @State private var spectrumRequest:SpectrumRequest?
+    @AppStorage("showReview") private var showReview=true
+    @AppStorage("showDuplicates") private var showDuplicates=true
+    @AppStorage("showUnique") private var showUnique=false
+    @AppStorage("showDamaged") private var showDamaged=false
+    func expanded(_ cat:GroupCategory)->Binding<Bool>{
+        switch cat {
+        case .review:return $showReview
+        case .duplicates:return $showDuplicates
+        case .unique:return $showUnique
+        case .damaged:return $showDamaged
+        }
+    }
+    func setExpanded(_ value:Bool){showReview=value;showDuplicates=value;showUnique=value;showDamaged=value}
+    func nextReview(after g:Group){
+        let candidates=m.groups.filter{$0.category == .review && !$0.tracks.contains{m.selection.contains($0.path)}}
+        if let n=candidates.first(where:{$0.id != g.id}){m.selectedGroup=n.id}
+    }
     var body: some View {
         VStack(alignment:.leading,spacing:12){
-            HStack {Text("FLAC Library Manager").font(.title2.bold());Spacer();Text("R3 • TEST • Copy only").foregroundStyle(.secondary)}
+            HStack {Text("FLAC Library Manager").font(.title2.bold());Spacer();Text("R4 • TEST • Copy only").foregroundStyle(.secondary)}
             HStack(alignment:.top){
                 VStack(alignment:.leading){
                     Text("Źródła (tylko odczyt)").font(.headline)
@@ -183,20 +222,49 @@ func verifyCopyGate() throws {
                 Button("Skanuj"){m.scan()}.disabled(m.busy || m.roots.isEmpty)
                 TextField("Filtruj nagrania",text:$m.filter)
                 Toggle("Do weryfikacji",isOn:$m.reviewsOnly)
-                Spacer();Text("Wybrano: \(m.selection.count)")
+                Spacer();Text("Wybrano: \(m.selection.count) • pominięte grupy: \(m.omittedGroups)")
                 Button("Kopiuj do MASTER…"){confirm=true}.disabled(m.busy || m.destination.isEmpty || m.selection.isEmpty)
             }
             HSplitView {
-                List(m.groups,selection:$m.selectedGroup){g in
-                    VStack(alignment:.leading){
-                        Text(g.tracks.first?.displayTitle ?? "").lineLimit(2)
-                        Text("\(g.tracks.count) • \(g.kind)").font(.caption).foregroundStyle(.secondary)
-                    }.tag(g.id)
-                }.frame(minWidth:220)
+                VStack(alignment:.leading,spacing:4){
+                    HStack{
+                        Button("Rozwiń wszystkie"){setExpanded(true)}
+                        Button("Zwiń wszystkie"){setExpanded(false)}
+                    }.buttonStyle(.borderless).font(.caption)
+                    List(selection:$m.selectedGroup){
+                        ForEach(GroupCategory.allCases){cat in
+                            let entries=m.groups.filter{$0.category==cat}.sorted{($0.tracks.first?.displayTitle ?? "").localizedStandardCompare($1.tracks.first?.displayTitle ?? "") == .orderedAscending}
+                            if !entries.isEmpty || !m.reviewsOnly {
+                                Section {
+                                    if expanded(cat).wrappedValue || !m.filter.isEmpty {
+                                        ForEach(entries){g in
+                                            VStack(alignment:.leading,spacing:2){
+                                                Text(g.tracks.first?.displayTitle ?? "").lineLimit(2)
+                                                Text("\(g.tracks.count) • \(g.kind) • \(g.tracks.filter{m.selection.contains($0.path)}.count) wybrano").font(.caption).foregroundStyle(.secondary)
+                                            }.tag(g.id)
+                                        }
+                                    }
+                                } header: {
+                                    Button{
+                                        expanded(cat).wrappedValue.toggle()
+                                    }label:{
+                                        HStack{
+                                            Image(systemName:expanded(cat).wrappedValue || !m.filter.isEmpty ? "chevron.down" : "chevron.right")
+                                            Text(cat.title).lineLimit(2);Spacer();Text("\(entries.count)")
+                                        }.contentShape(Rectangle())
+                                    }.buttonStyle(.plain)
+                                }
+                            }
+                        }
+                    }
+                }.frame(minWidth:300)
                 ScrollView {
                     if let g=m.report?.groups.first(where:{$0.id==m.selectedGroup}) {
                         VStack(alignment:.leading,spacing:12){
                             Text(g.reason).font(.callout)
+                            if g.category == .review {
+                                Button("Zatwierdź i przejdź dalej"){nextReview(after:g)}.disabled(m.busy || !g.tracks.contains{m.selection.contains($0.path)})
+                            }
                             Button("Porównaj widma…"){spectrumRequest=SpectrumRequest(tracks:g.tracks,roots:m.roots,initial:nil)}.disabled(m.busy || !g.tracks.contains{$0.integrity=="verified"})
                             ForEach(g.tracks){t in
                                 VStack(alignment:.leading,spacing:4){
@@ -204,7 +272,7 @@ func verifyCopyGate() throws {
                                         Text(t.artist+" – "+t.title).font(.headline)
                                     }.disabled(t.integrity != "verified" || m.busy)
                                     if g.recommended == t.path {
-                                        Text("Rekomendowana kopia • \(g.kind == "exact" ? "identyczne PCM, ranking metadanych i okładki" : "brak dopasowania w R3")").font(.caption).foregroundStyle(.green)
+                                        Text("Rekomendowana kopia • \(g.kind == "exact" ? "identyczne PCM, ranking metadanych i okładki" : g.kind == "quality" ? "porównanie próbek i głębi bitowej" : "brak dopasowania w R4")").font(.caption).foregroundStyle(.green)
                                     }
                                     Text("Punktacja metadanych: \(t.metadataScore)/11").font(.caption).foregroundStyle(.secondary)
                                     Text(t.path).font(.caption).textSelection(.enabled)
@@ -250,8 +318,16 @@ func verifyCopyGate() throws {
                 Text(m.status).font(.caption).textSelection(.enabled)
                 if let r=m.report,!r.errors.isEmpty{DisclosureGroup("Błędy skanowania"){ForEach(Array(r.errors.enumerated()),id:\.offset){_,e in Text(e).font(.caption)}}}
             }.frame(maxHeight:90)
-            Text("R3: dopasowanie PCM/tagi/ISRC. Różne nagrania wymagają decyzji ręcznej. Brak oceny autentycznego Hi-Res.").font(.caption).foregroundStyle(.secondary)
-        }.padding(16).frame(minWidth:900,minHeight:580).confirmationDialog("Kopiować wybrane pliki? Źródła pozostaną nienaruszone.",isPresented:$confirm){Button("Kopiuj"){m.copy()};Button("Anuluj",role:.cancel){}}
+            Text("R4: dopasowanie PCM/tagi/ISRC. Różne nagrania wymagają decyzji ręcznej. Brak oceny autentycznego Hi-Res.").font(.caption).foregroundStyle(.secondary)
+        }.padding(16).frame(minWidth:900,minHeight:580).confirmationDialog("Kopiowanie do MASTER",isPresented:$confirm){
+            if m.omittedGroups > 0 {
+                Button("Kopiuj mimo pominiętych grup"){m.copy()}
+                Button("Przejdź do weryfikacji"){m.reviewsOnly=true;showReview=true;m.selectedGroup=m.groups.first(where:{g in !g.tracks.contains{m.selection.contains($0.path)}})?.id}
+            } else {Button("Kopiuj"){m.copy()}}
+            Button("Anuluj",role:.cancel){}
+        } message:{
+            Text("Wybrano \(m.selection.count) plików. Bez wyboru: \(m.omittedGroups) grup, w tym \(m.unresolvedGroups) wymagających decyzji. Błędy skanowania: \(m.report?.errors.count ?? 0). Źródła pozostaną nienaruszone.")
+        }
             .sheet(item:$spectrumRequest){request in SpectrogramView(request:request)}
     }
 }
