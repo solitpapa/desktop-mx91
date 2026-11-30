@@ -1,0 +1,52 @@
+# Local OS and IDE data
+.DS_Store
+.AppleDouble
+.LSOverride
+.idea/
+.vscode/
+*.xcuserstate
+xcuserdata/
+# Build products
+.build/
+build/
+dist/
+DerivedData/
+*.app/
+*.dmg
+*.pkg
+*.zip
+*.xcarchive/
+# Credentials and machine-specific settings
+.env
+.env.*
+*.pem
+*.key
+*.p12
+*.pfx
+*.mobileprovision
+*.provisionprofile
+*.local
+*.local.json
+# Media and user-generated data
+*.[fF][lL][aA][cC]
+*.[wW][aA][vV]
+*.[mM][pP]3
+*.[mM]4[aA]
+*.[aA][iI][fF][fF]
+*.[aA][lL][aA][cC]
+*.[oO][gG][gG]
+*.[oO][pP][uU][sS]
+*.m3u
+*.m3u8
+*.sqlite*
+*.db
+*.log
+*.csv
+*.jpg
+*.jpeg
+*.png
+*.webp
+Music/
+MASTER/
+Quarantine/
+reports/
