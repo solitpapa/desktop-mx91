@@ -59,6 +59,8 @@ type Job struct {
  Roots []string `json:"roots"`
  Destination string `json:"destination"`
  Tracks []Track `json:"tracks"`
+ Cleanup []CleanupPlan `json:"cleanup,omitempty"`
+ Batch string `json:"batch,omitempty"`
 }
 func readN(r io.Reader,n int)([]byte,error){
  if n<0||n>metadataLimit{return nil,errors.New("invalid length")}
@@ -249,7 +251,8 @@ func appleDoubleSidecar(p string)bool{
  version:=binary.BigEndian.Uint32(header[4:8])
  return version==0x00010000||version==0x00020000
 }
-func scanWithProgress(roots []string,decoder string,notify func(ScanProgress))Report{
+func scanWithProgress(roots []string,decoder string,notify func(ScanProgress))Report{return scanMode(roots,decoder,notify,false)}
+func scanMode(roots []string,decoder string,notify func(ScanProgress),shallow bool)Report{
  if notify==nil{notify=func(ScanProgress){}}
  r:=Report{Groups:[]Group{},Errors:[]string{}};ts:=[]Track{};seen:=map[string]bool{}
  items:=[]scanItem{}
@@ -258,6 +261,7 @@ func scanWithProgress(roots []string,decoder string,notify func(ScanProgress))Re
   root,e:=realDir(s);if e!=nil{r.Errors=append(r.Errors,s+": "+e.Error());continue}
   e=filepath.WalkDir(root,func(p string,d os.DirEntry,e error)error{
    if e!=nil{r.Errors=append(r.Errors,p+": "+e.Error());return nil}
+   if d.IsDir()&&p!=root&&(shallow||d.Name()==quarantineName){return filepath.SkipDir}
    if d.Type()&os.ModeSymlink!=0||d.IsDir()||!strings.EqualFold(filepath.Ext(p),".flac")||seen[p]{return nil}
    seen[p]=true
    if appleDoubleSidecar(p){r.IgnoredAppleDouble++;return nil}
@@ -325,6 +329,6 @@ func main(){
  if len(os.Args)!=2{fmt.Fprintln(os.Stderr,"scan | copy");os.Exit(2)}
  decoder:="";self,e:=os.Executable();if e==nil{p:=filepath.Join(filepath.Dir(self),"flac-verifier");if s,e:=os.Lstat(p);e==nil&&s.Mode().IsRegular()&&s.Mode().Perm()&0111!=0{decoder=p}}
  var j Job;if e:=json.NewDecoder(io.LimitReader(os.Stdin,256<<20)).Decode(&j);e!=nil{fmt.Fprintln(os.Stderr,e);os.Exit(2)}
- enc:=json.NewEncoder(os.Stdout);switch os.Args[1]{case "scan":e=enc.Encode(scanWithProgress(j.Roots,decoder,scanReporter(os.Stderr)));case "copy":e=enc.Encode(copyJob(j,decoder));case "spectrum":e=enc.Encode(analyzeSpectra(j,decoder));case "artwork":e=enc.Encode(readArtwork(j));default:e=errors.New("unknown action")}
+ enc:=json.NewEncoder(os.Stdout);switch os.Args[1]{case "scan":e=enc.Encode(scanWithProgress(j.Roots,decoder,scanReporter(os.Stderr)));case "scan-clean":e=enc.Encode(scanMode(j.Roots,decoder,scanReporter(os.Stderr),true));case "clean-stage":e=enc.Encode(stageCleanup(j,decoder,scanReporter(os.Stderr)));case "clean-check":e=enc.Encode(checkCleanup(j,decoder,false));case "clean-permanent":e=enc.Encode(checkCleanup(j,decoder,true));case "clean-undo":e=enc.Encode(undoCleanup(j));case "copy":e=enc.Encode(copyJob(j,decoder));case "spectrum":e=enc.Encode(analyzeSpectra(j,decoder));case "artwork":e=enc.Encode(readArtwork(j));default:e=errors.New("unknown action")}
  if e!=nil{fmt.Fprintln(os.Stderr,e);os.Exit(1)}
 }
