@@ -177,16 +177,41 @@ struct SelectionMark:View{
             cleanupID=nil;cleanupProgress=nil;busy=false;invalidateReport()
         }
     }
-    func runUndo(){
+    func openQuarantine(){
+        guard let root=roots.first else{return}
+        let u=URL(fileURLWithPath:root).appendingPathComponent(".flac-library-quarantine",isDirectory:true)
+        if FileManager.default.fileExists(atPath:u.path){NSWorkspace.shared.open(u)}
+        else{status="Kwarantanna jeszcze nie została utworzona."}
+    }
+    func openTrash(){
+        guard let root=roots.first else{return}
+        let src=URL(fileURLWithPath:root)
+        let url=(try? FileManager.default.url(for:.trashDirectory,in:.userDomainMask,appropriateFor:src,create:false)) ?? FileManager.default.homeDirectoryForCurrentUser.appendingPathComponent(".Trash")
+        if !NSWorkspace.shared.open(url){status="Otwórz Kosz ręcznie w Docku."}
+    }
+    func chooseTrashBatch(){
         guard !busy,mode == .clean,roots.count==1 else{return}
-        let j=Job(roots:roots,destination:"",tracks:[])
-        busy=true;status="Przywracanie ostatniej kwarantanny…"
+        let panel=NSOpenPanel()
+        panel.canChooseDirectories=true;panel.canChooseFiles=false;panel.allowsMultipleSelection=false;panel.showsHiddenFiles=true
+        panel.message="Wskaż cały katalog batch-… z Kosza. Musi zawierać manifest.json. Jeśli macOS blokuje dostęp, odłóż katalog do kwarantanny i użyj przywracania z kwarantanny."
+        panel.prompt="Przywróć"
+        if panel.runModal()==.OK,let u=panel.url{runUndo(fromTrash:true,source:u.resolvingSymlinksInPath().path)}
+    }
+    func runUndo(fromTrash:Bool=false,source:String=""){
+        guard !busy,mode == .clean,roots.count==1 else{return}
+        let j=Job(roots:roots,destination:source,tracks:[])
+        let action=fromTrash ? "clean-restore-trash" : "clean-undo"
+        busy=true;status=fromTrash ? "Przywracanie z Kosza…" : "Przywracanie z kwarantanny…"
         Task{
             do{
-                let r=try await Task.detached(priority:.utility){try engine("clean-undo",j,as:CleanupResult.self)}.value
-                status="Przywrócono \(r.done) plików. "+r.errors.joined(separator:"\n")+"\nRaport: "+r.batch
+                let r=try await Task.detached(priority:.utility){try engine(action,j,as:CleanupResult.self)}.value
+                if r.done==0 && !r.errors.isEmpty {
+                    status="Nie przywrócono plików. "+r.errors.joined(separator:"\n")
+                    if !fromTrash{status+="\nJeśli użyto Kosza macOS, wybierz „Przywróć z Kosza…”."}
+                }else{status="Przywrócono \(r.done) plików. "+r.errors.joined(separator:"\n")+"\nRaport: "+r.batch}
+                if r.done>0{invalidateReport()}
             }catch{status=error.localizedDescription}
-            busy=false;invalidateReport()
+            busy=false
         }
     }
 }

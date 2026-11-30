@@ -1,6 +1,8 @@
 package main
 import(
  "encoding/json"
+ "bytes"
+ "strconv"
  "errors"
  "fmt"
  "io"
@@ -150,9 +152,19 @@ func loadManifest(root,batch string)(CleanupManifest,error){
  parent,e:=quarantineDir(root,false);if e!=nil{return m,e}
  if filepath.Dir(batch)!=parent||!strings.HasPrefix(filepath.Base(batch),"batch-"){return m,errors.New("Nieprawidłowa ścieżka operacji")}
  real,e:=filepath.EvalSymlinks(batch);if e!=nil||real!=batch{return m,errors.New("Nieprawidłowa kwarantanna")}
- st,e:=os.Lstat(filepath.Join(batch,"manifest.json"));if e!=nil||!st.Mode().IsRegular()||st.Size()>128<<20{return m,errors.New("Brak poprawnego raportu")}
- f,e:=os.Open(filepath.Join(batch,"manifest.json"));if e!=nil{return m,e};defer f.Close()
- if e=json.NewDecoder(io.LimitReader(f,128<<20)).Decode(&m);e!=nil{return m,e}
+ data,e:=readCleanupReport(filepath.Join(batch,"manifest.json"));if e!=nil{return m,e}
+ return parseCleanupReport(root,data)
+}
+func readCleanupReport(p string)([]byte,error){
+ st,e:=os.Lstat(p);if e!=nil{return nil,e}
+ if !st.Mode().IsRegular()||st.Size()>128<<20{return nil,errors.New("Niepoprawny raport")}
+ f,e:=os.Open(p);if e!=nil{return nil,e};defer f.Close()
+ opened,e:=f.Stat();if e!=nil||!os.SameFile(st,opened){return nil,errors.New("Zmieniono raport")}
+ return io.ReadAll(io.LimitReader(f,128<<20))
+}
+func parseCleanupReport(root string,data []byte)(CleanupManifest,error){
+ var m CleanupManifest
+ if e:=json.Unmarshal(data,&m);e!=nil{return m,e}
  if m.Version!=1||m.Root!=root||len(m.Keep)==0||len(m.Entries)==0{return m,errors.New("Niepoprawny raport")}
  seen:=map[string]bool{}
  for i,v:=range m.Entries{
@@ -243,6 +255,96 @@ func undoCleanup(j Job)CleanupResult{
   t,e:=inspect(src,batch);if e!=nil||t.FileSHA!=v.SHA{r.Errors=append(r.Errors,v.Source+": zmieniona kopia");continue}
   if e=restoreExclusive(src,v.Source,v.SHA);e!=nil{r.Errors=append(r.Errors,v.Source+": "+e.Error());continue};r.Done++
   if e=logCleanup(batch,"restored",v.Source);e!=nil{r.Errors=append(r.Errors,e.Error())}
+ }
+ return r
+}
+
+// Recovery from Trash requires a byte-identical local audit, an exact batch
+// identifier, verified source bytes and an exclusive destination. R9 journals
+// remain compatible. Never use Finder's Put Back on numbered FLAC files.
+func validBatchName(s string)bool{
+ if !strings.HasPrefix(s,"batch-"){return false}
+ n:=strings.TrimPrefix(s,"batch-");if len(n)==0||len(n)>20{return false}
+ for _,c:=range n{if c<'0'||c>'9'{return false}}
+ return true
+}
+func trashRoots(root string)[]string{
+ uid:=strconv.Itoa(os.Getuid())
+ out:=[]string{}
+ if home,e:=os.UserHomeDir();e==nil{out=append(out,filepath.Join(home,".Trash"))}
+ // Only exact per-user Trash directories on ancestors of the chosen volume.
+ for p:=root;;p=filepath.Dir(p){
+  if filepath.Dir(p)=="/Volumes"||p=="/"{out=append(out,filepath.Join(p,".Trashes",uid))}
+  if filepath.Dir(p)==p{break}
+ }
+ return out
+}
+func trashCandidate(root,parent,source string)(string,CleanupManifest,error){
+ var empty CleanupManifest
+ if !filepath.IsAbs(source){return "",empty,errors.New("Niepoprawna ścieżka odzyskiwania")}
+ source=filepath.Clean(source)
+ real,e:=realDir(source);if e!=nil||real!=source{return "",empty,errors.New("Katalog odzyskiwania niedostępny lub jest dowiązaniem")}
+ if within(root,source)||within(source,root){return "",empty,errors.New("Wskaż katalog operacji w Koszu, nie folder źródłowy")}
+ st,e:=os.Lstat(source);if e!=nil||!st.IsDir()||st.Mode()&os.ModeSymlink!=0{return "",empty,errors.New("Niepoprawny katalog")}
+ data,e:=readCleanupReport(filepath.Join(source,"manifest.json"));if e!=nil{return "",empty,e}
+ // Match the exact audit. A Finder-renamed Trash folder is supported only if
+ // its manifest matches a unique local audit, never based on its name alone.
+ ds,e:=os.ReadDir(parent);if e!=nil{return "",empty,e}
+ matched:=""
+ for _,d:=range ds{
+  if !strings.HasSuffix(d.Name(),"-report.json"){continue}
+  name:=strings.TrimSuffix(d.Name(),"-report.json")
+  if !validBatchName(name){continue}
+  audit,e:=readCleanupReport(filepath.Join(parent,d.Name()))
+  if e==nil&&bytes.Equal(data,audit){if matched!=""{return "",empty,errors.New("Niejednoznaczny raport")};matched=name}
+ }
+ if matched==""{return "",empty,errors.New("Brak zgodnego raportu operacji w wybranym folderze")}
+ m,e:=parseCleanupReport(root,data);if e!=nil{return "",empty,e}
+ return filepath.Join(parent,matched),m,nil
+}
+func recoverTrash(j Job)CleanupResult{
+ r:=cleanResult();fail:=func(e error)CleanupResult{r.Errors=append(r.Errors,e.Error());return r}
+ root,e:=cleanRoot(j);if e!=nil{return fail(e)}
+ parent,e:=quarantineDir(root,false);if e!=nil{return fail(e)}
+ source:=j.Destination
+ if source==""{
+  // Locate the newest eligible Trash operation without scanning user data.
+  ds,e:=os.ReadDir(parent);if e!=nil{return fail(e)}
+  type candidate struct{name string;time int64};cs:=[]candidate{}
+  for _,d:=range ds{
+   if !strings.HasSuffix(d.Name(),"-report.json"){continue}
+   name:=strings.TrimSuffix(d.Name(),"-report.json");if !validBatchName(name){continue}
+   if st,e:=d.Info();e==nil&&st.Mode().IsRegular(){cs=append(cs,candidate{name,st.ModTime().UnixNano()})}
+  }
+  sort.Slice(cs,func(i,j int)bool{return cs[i].time>cs[j].time})
+  for _,c:=range cs{
+   // Do not skip a more recent operation and unexpectedly restore an older one.
+   for _,dir:=range trashRoots(root){
+    p:=filepath.Join(dir,c.name)
+    if _,e:=os.Lstat(p);e==nil{source=p;break}
+   }
+   if source!=""{break}
+   // Only try the newest report; explicit folder selection handles older batches.
+   break
+  }
+  if source==""{return fail(errors.New("Nie znaleziono ostatniego katalogu w Koszu lub macOS odmówił dostępu. Użyj „Wskaż folder z Kosza…”"))}
+ }
+ auditBatch,m,e:=trashCandidate(root,parent,source);if e!=nil{return fail(e)}
+ r.Batch=auditBatch;r.Total=len(m.Entries)
+ // Validate every pending file before modifying any original path.
+ pending:=[]CleanupEntry{}
+ for _,v:=range m.Entries{
+  src:=filepath.Join(source,v.Stored)
+  if _,e:=os.Lstat(src);os.IsNotExist(e){continue}
+  t,e:=inspect(src,source);if e!=nil||t.FileSHA!=v.SHA{return fail(errors.New("Zmieniony lub niedostępny plik w Koszu: "+v.Source))}
+  pending=append(pending,v)
+ }
+ if len(pending)==0{return fail(errors.New("Brak nagrań do przywrócenia w tym katalogu"))}
+ for _,v:=range pending{
+  src:=filepath.Join(source,v.Stored)
+  t,e:=inspect(src,source);if e!=nil||t.FileSHA!=v.SHA{r.Errors=append(r.Errors,v.Source+": zmieniona kopia");continue}
+  if e=restoreExclusive(src,v.Source,v.SHA);e!=nil{r.Errors=append(r.Errors,v.Source+": "+e.Error());continue};r.Done++
+  if e=logCleanup(auditBatch,"restored-from-trash",v.Source);e!=nil{r.Errors=append(r.Errors,e.Error())}
  }
  return r
 }

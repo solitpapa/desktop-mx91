@@ -273,6 +273,7 @@ func verifyCopyGate() throws {
     @StateObject var m=Model(); @State private var confirm=false
     @State private var confirmClean=false
     @State private var confirmUndo=false
+    @State private var confirmTrashUndo=false
     @State private var permanentText=""
     @StateObject private var comparison=ComparisonWindow()
     @AppStorage("showArtworks") private var showArtworks=true
@@ -309,7 +310,7 @@ func verifyCopyGate() throws {
     }
     var body: some View {
         VStack(alignment:.leading,spacing:12){
-            HStack {Text("FLAC Library Manager").font(.title2.bold());Spacer();Text("R9 • TEST").foregroundStyle(.secondary)}
+            HStack {Text("FLAC Library Manager").font(.title2.bold());Spacer();Text("R10 • TEST").foregroundStyle(.secondary)}
             Picker("Tryb pracy",selection:Binding(get:{m.mode},set:{m.changeMode($0)})){
                 Text("Kopiowanie do MASTER").tag(WorkMode.copy)
                 Text("Usuwanie duplikatów").tag(WorkMode.clean)
@@ -333,7 +334,15 @@ func verifyCopyGate() throws {
                         Text("Sposób usuwania").font(.headline)
                         Picker("Sposób",selection:$m.removalMethod){ForEach(RemovalMethod.allCases){v in Text(v.rawValue).tag(v)}}.labelsHidden()
                         Text("Tylko pliki bezpośrednio w folderze. Podfoldery i ostatnie kopie są chronione.").font(.caption).foregroundStyle(.secondary)
-                        Button("Cofnij ostatnią kwarantannę…"){confirmUndo=true}.disabled(m.roots.count != 1)
+                        HStack{
+                            Button("Przywróć z kwarantanny…"){confirmUndo=true}
+                            Button("Przywróć z Kosza…"){confirmTrashUndo=true}
+                            Button("Wskaż folder z Kosza…"){m.chooseTrashBatch()}
+                        }.disabled(m.roots.count != 1)
+                        HStack{
+                            Button("Otwórz kwarantannę"){m.openQuarantine()}
+                            Button("Otwórz Kosz"){m.openTrash()}
+                        }.disabled(m.roots.count != 1)
                     }.frame(maxWidth:.infinity,alignment:.leading)
                 }
             }.frame(height:135).disabled(m.busy)
@@ -440,7 +449,7 @@ func verifyCopyGate() throws {
                                         }
                                     }.disabled(t.integrity != "verified" || m.busy || (m.mode == .clean && !m.cleanEligible(g)))
                                     if g.recommended == t.path {
-                                        Text("Rekomendowana kopia • \(g.kind == "exact" ? "identyczne PCM, ranking metadanych i okładki" : g.kind == "quality" ? "porównanie próbek i głębi bitowej" : g.kind == "full" ? "potwierdzony fragment PCM" : "brak dopasowania w R9")").font(.caption).foregroundStyle(.green)
+                                        Text("Rekomendowana kopia • \(g.kind == "exact" ? "identyczne PCM, ranking metadanych i okładki" : g.kind == "quality" ? "porównanie próbek i głębi bitowej" : g.kind == "full" ? "potwierdzony fragment PCM" : "brak dopasowania w R10")").font(.caption).foregroundStyle(.green)
                                     }
                                     Text("Punktacja metadanych: \(t.metadataScore)/11").font(.caption).foregroundStyle(.secondary)
                                     HStack(alignment:.top,spacing:10){
@@ -514,7 +523,7 @@ func verifyCopyGate() throws {
                 Text(m.status).font(.caption).textSelection(.enabled)
                 if let r=m.report,!r.errors.isEmpty{DisclosureGroup("Błędy skanowania"){ForEach(Array(r.errors.enumerated()),id:\.offset){_,e in Text(e).font(.caption)}}}
             }.frame(maxHeight:90)
-            Text("R9: PCM, tagi, ISRC, porównanie głębi bitowej i dokładnych fragmentów brzegowych. Pozostałe przypadki: decyzja ręczna.").font(.caption).foregroundStyle(.secondary)
+            Text("R10: PCM, tagi, ISRC, porównanie głębi bitowej i dokładnych fragmentów brzegowych. Pozostałe przypadki: decyzja ręczna.").font(.caption).foregroundStyle(.secondary)
         }.padding(16).frame(minWidth:900,minHeight:580).confirmationDialog("Kopiowanie do MASTER",isPresented:$confirm){
             if m.omittedGroups > 0 || (m.report?.errors.count ?? 0)>0 {
                 Button("Kopiuj mimo pominiętych grup lub błędów"){m.copy()}
@@ -536,7 +545,7 @@ func verifyCopyGate() throws {
                     TextField("USUŃ",text:$permanentText)
                 }
                 if m.removalMethod == .trash{
-                    Text("W razie braku obsługi Kosza kopie pozostaną w kwarantannie. Przywrócenie z Kosza odtwarza folder operacji; następnie użyj Cofnij kwarantannę.").font(.caption)
+                    Text("W razie braku obsługi Kosza kopie pozostaną w kwarantannie. Aby przywrócić, użyj „Przywróć z Kosza” lub wskaż katalog operacji.").font(.caption)
                 }
                 HStack{
                     Button("Anuluj"){confirmClean=false}
@@ -550,6 +559,10 @@ func verifyCopyGate() throws {
             Button("Przywróć"){m.runUndo()}
             Button("Anuluj",role:.cancel){}
         }message:{Text("Istniejące pliki nie zostaną nadpisane.")}
+        .confirmationDialog("Przywrócić ostatnią operację z Kosza?",isPresented:$confirmTrashUndo){
+            Button("Przywróć"){m.runUndo(fromTrash:true)}
+            Button("Anuluj",role:.cancel){}
+        }message:{Text("Aplikacja zweryfikuje raport i sumy SHA-256. Istniejące pliki nie zostaną nadpisane.")}
     }
 }
 @main @MainActor struct LibraryApp: App {
