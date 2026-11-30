@@ -2,7 +2,7 @@ package main
 import("bytes";"crypto/sha256";"encoding/binary";"fmt";"math";"os";"os/exec";"path/filepath";"strings";"testing")
 func decoder(t *testing.T)string{t.Helper();p:=os.Getenv("FLAC_VERIFIER");if !filepath.IsAbs(p){t.Fatal("FLAC_VERIFIER must be absolute")};return p}
 func fixture(t *testing.T,dir,name string,secs,level int,tag string)string{
- t.Helper();var b bytes.Buffer
+ t.Helper();var e error;dir,e=filepath.EvalSymlinks(dir);if e!=nil{t.Fatal(e)};var b bytes.Buffer
  w:=func(v any){if e:=binary.Write(&b,binary.LittleEndian,v);e!=nil{t.Fatal(e)}}
  n:=8000*secs;b.WriteString("RIFF");w(uint32(36+n*2));b.WriteString("WAVEfmt ");w(uint32(16));w(uint16(1));w(uint16(1));w(uint32(8000));w(uint32(16000));w(uint16(2));w(uint16(16));b.WriteString("data");w(uint32(n*2))
  for i:=0;i<n;i++{w(int16(15000*math.Sin(float64(i)*.07)))}
