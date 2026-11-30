@@ -98,6 +98,29 @@ cp -R "$app" "$work/package/"
 cp "$work/flac-1.5.0.tar.xz" "$work/package/"
 cp "$work/flac-1.5.0"/COPYING* "$work/package/"
 cp dist/*.txt "$work/package/"
-hdiutil create -volname 'FLAC Library Manager R1 TEST' -srcfolder "$work/package" -format UDZO -ov dist/FLAC-Library-Manager-R1-arm64-TEST.dmg
-hdiutil verify dist/FLAC-Library-Manager-R1-arm64-TEST.dmg
-(cd dist && shasum -a 256 FLAC-Library-Manager-R1-arm64-TEST.dmg > SHA256SUMS.txt)
+# Always provide a verified macOS ZIP; image creation may fail on hosted runners.
+ditto -c -k --sequesterRsrc --keepParent "$work/package" dist/FLAC-Library-Manager-R1-arm64-TEST.zip
+unzip -tq dist/FLAC-Library-Manager-R1-arm64-TEST.zip
+mkdir -p "$work/extracted" "$work/master2"
+ditto -x -k dist/FLAC-Library-Manager-R1-arm64-TEST.zip "$work/extracted"
+unpacked="$work/extracted/package/FLAC Library Manager.app"
+codesign --verify --deep --strict --verbose=2 "$unpacked" 2>&1 | tee dist/archive-audit.txt
+"$unpacked/Contents/MacOS/FLAC Library Manager" --smoke-test "$work/synthetic" "$work/master2" | tee -a dist/archive-audit.txt
+python3 - "$work" <<'PY'
+import pathlib,sys,hashlib
+p=pathlib.Path(sys.argv[1])
+a=list((p/"synthetic").glob("*.flac"))
+b=list((p/"master2").glob("*.flac"))
+assert len(a)==2 and len(b)==1
+h=lambda f:hashlib.sha256(f.read_bytes()).digest()
+assert h(b[0]) in {h(f) for f in a}
+print("Verified archive extraction and byte-identical copy.")
+PY
+# Best-effort DMG; a failed disk-image operation cannot invalidate the checked ZIP.
+if hdiutil create -volname 'FLAC Library Manager R1 TEST' -srcfolder "$work/package" -fs HFS+ -format UDZO -ov dist/FLAC-Library-Manager-R1-arm64-TEST.dmg && hdiutil verify dist/FLAC-Library-Manager-R1-arm64-TEST.dmg; then
+ echo "DMG verified"
+else
+ rm -f dist/FLAC-Library-Manager-R1-arm64-TEST.dmg
+ echo "DMG unavailable; independently verified ZIP retained"
+fi
+(cd dist && shasum -a 256 FLAC-Library-Manager-R1-arm64-TEST.* > SHA256SUMS.txt)
