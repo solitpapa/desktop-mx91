@@ -195,7 +195,7 @@ struct SelectionMark:View{
         panel.canChooseDirectories=true;panel.canChooseFiles=false;panel.allowsMultipleSelection=false;panel.showsHiddenFiles=true
         panel.message="Wskaż cały katalog batch-… z Kosza. Musi zawierać manifest.json. Jeśli macOS blokuje dostęp, odłóż katalog do kwarantanny i użyj przywracania z kwarantanny."
         panel.prompt="Przywróć"
-        if panel.runModal()==.OK,let u=panel.url{runUndo(fromTrash:true,source:u.resolvingSymlinksInPath().path)}
+        if panel.runModal() == .OK,let u=panel.url{runUndo(fromTrash:true,source:u.resolvingSymlinksInPath().path)}
     }
     func runUndo(fromTrash:Bool=false,source:String=""){
         guard !busy,mode == .clean,roots.count==1 else{return}
