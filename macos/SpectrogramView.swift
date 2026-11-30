@@ -25,7 +25,7 @@ func initialSpectrumPaths(_ request:SpectrumRequest)->[String]{
     if let p=request.initial{return valid.contains(where:{$0.path==p}) ? [p] : []}
     return Array(valid.prefix(2).map(\.path))
 }
-@MainActor final class ComparisonWindow:ObservableObject,NSWindowDelegate {
+@MainActor final class ComparisonWindow:NSObject,ObservableObject,NSWindowDelegate {
     private var window:NSWindow?
     func present(_ request:SpectrumRequest,choose:@escaping(String,[String])->Bool){
         window?.close()
