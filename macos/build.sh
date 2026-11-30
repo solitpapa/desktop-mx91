@@ -50,8 +50,8 @@ cat > "$app/Contents/Info.plist" <<'PLIST'
 <key>CFBundleIdentifier</key><string>local.desktop.mx91.flaclibrary</string>
 <key>CFBundleExecutable</key><string>FLAC Library Manager</string>
 <key>CFBundlePackageType</key><string>APPL</string>
-<key>CFBundleShortVersionString</key><string>0.6.0</string>
-<key>CFBundleVersion</key><string>6</string>
+<key>CFBundleShortVersionString</key><string>0.7.0</string>
+<key>CFBundleVersion</key><string>7</string>
 <key>LSMinimumSystemVersion</key><string>14.0</string>
 <key>NSHighResolutionCapable</key><true/>
 </dict></plist>
@@ -102,10 +102,10 @@ assert h(b[0]) in {h(f) for f in a}
 print("Copied FLAC is byte-identical to source.")
 PY
 # Always provide a verified macOS ZIP; image creation may fail on hosted runners.
-ditto -c -k --sequesterRsrc --keepParent "$app" dist/FLAC-Library-Manager-R6-arm64-TEST.zip
-unzip -tq dist/FLAC-Library-Manager-R6-arm64-TEST.zip
+ditto -c -k --sequesterRsrc --keepParent "$app" dist/FLAC-Library-Manager-R7-arm64-TEST.zip
+unzip -tq dist/FLAC-Library-Manager-R7-arm64-TEST.zip
 mkdir -p "$work/extracted" "$work/master2"
-ditto -x -k dist/FLAC-Library-Manager-R6-arm64-TEST.zip "$work/extracted"
+ditto -x -k dist/FLAC-Library-Manager-R7-arm64-TEST.zip "$work/extracted"
 unpacked="$work/extracted/FLAC Library Manager.app"
 test -d "$unpacked"
 codesign --verify --deep --strict --verbose=2 "$unpacked" 2>&1 | tee dist/archive-audit.txt
@@ -120,4 +120,4 @@ h=lambda f:hashlib.sha256(f.read_bytes()).digest()
 assert h(b[0]) in {h(f) for f in a}
 print("Verified archive extraction and byte-identical copy.")
 PY
-(cd dist && shasum -a 256 FLAC-Library-Manager-R6-arm64-TEST.zip > SHA256SUMS.txt)
+(cd dist && shasum -a 256 FLAC-Library-Manager-R7-arm64-TEST.zip > SHA256SUMS.txt)

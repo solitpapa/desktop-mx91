@@ -28,18 +28,14 @@ actor ArtworkCache {
         if let existing=cache.object(forKey:key){return existing.value}
         if Task.isCancelled{return ArtworkPreview(png:nil,width:0,height:0,format:"",error:"Anulowano")}
         let result:ArtworkPreview
-        if !track.cover {
-            result=ArtworkPreview(png:nil,width:0,height:0,format:"",error:"Brak okładki")
-        } else {
-            do {
-                let r=try engine("artwork",Job(roots:roots,destination:"",tracks:[track]),as:ArtworkResponse.self)
-                result=try renderArtwork(r,pixels:pixels)
-            } catch {
-                result=ArtworkPreview(png:nil,width:0,height:0,format:"",error:error.localizedDescription)
-            }
+        do {
+            let r=try engine("artwork",Job(roots:roots,destination:"",tracks:[track]),as:ArtworkResponse.self)
+            result=try renderArtwork(r,pixels:pixels)
+        } catch {
+            result=ArtworkPreview(png:nil,width:0,height:0,format:"",error:error.localizedDescription)
         }
         let cost=max(1,(result.png?.count ?? 0)+pixels*pixels*4)
-        if result.error.isEmpty || !track.cover{cache.setObject(CachedArtwork(result),forKey:key,cost:cost)}
+        if result.error.isEmpty{cache.setObject(CachedArtwork(result),forKey:key,cost:cost)}
         return result
     }
 }

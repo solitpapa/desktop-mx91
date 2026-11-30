@@ -1,5 +1,5 @@
 package main
-import("testing";"os";"bytes";"image";"image/color";"image/png";"encoding/binary";"crypto/sha256";"path/filepath")
+import("testing";"os";"bytes";"image";"image/color";"image/png";"encoding/binary";"encoding/base64";"crypto/sha256";"path/filepath")
 func TestArtworkReadOnly(t *testing.T){
  root:=t.TempDir();p:=fixture(t,root,"cover",2,5,"Artwork")
  var pic bytes.Buffer
@@ -26,4 +26,31 @@ func TestArtworkMissing(t *testing.T){
  root:=t.TempDir();fixture(t,root,"none",1,5,"Artwork");r:=scan([]string{root},decoder(t))
  a:=readArtwork(Job{Roots:[]string{root},Tracks:r.Groups[0].Tracks})
  if a.Error!=""||len(a.Data)!=0{t.Fatal(a)}
+}
+
+func TestArtworkZeroDeclaredAndComment(t *testing.T){
+ var buf bytes.Buffer
+ if e:=png.Encode(&buf,image.NewRGBA(image.Rect(0,0,31,23)));e!=nil{t.Fatal(e)}
+ var block bytes.Buffer
+ put:=func(v uint32){if e:=binary.Write(&block,binary.BigEndian,v);e!=nil{t.Fatal(e)}}
+ field:=func(b []byte){put(uint32(len(b)));block.Write(b)}
+ put(0);field([]byte("image/png"));field(nil);put(0);put(0);put(0);put(0);field(buf.Bytes())
+ tr:=Track{Tags:map[string][]string{}}
+ if e:=parsePicture(block.Bytes(),&tr);e!=nil||!tr.Cover||tr.CoverWidth!=31||tr.CoverHeight!=23{t.Fatal(tr,e)}
+ for _,item:=range []struct{k string;b []byte}{{"METADATA_BLOCK_PICTURE",block.Bytes()},{"COVERART",buf.Bytes()}}{
+  text:=item.k+"="+base64.StdEncoding.EncodeToString(item.b)
+  var b bytes.Buffer
+  for _,v:=range []uint32{0,1,uint32(len(text))}{if e:=binary.Write(&b,binary.LittleEndian,v);e!=nil{t.Fatal(e)}}
+  b.WriteString(text)
+  track:=Track{Tags:map[string][]string{}}
+  if e:=parseTags(b.Bytes(),&track);e!=nil||!track.Cover||track.CoverWidth!=31||len(track.Tags)!=0{t.Fatal(track,e)}
+  a:=commentArtwork(b.Bytes());if a.Width!=31||a.Height!=23||a.Format!="png"{t.Fatal(a)}
+ }
+}
+func TestDecodeHashRejectsWrongMD5(t *testing.T){
+ root:=t.TempDir();p:=fixture(t,root,"wrong",2,5,"Song")
+ tr,e:=inspect(p,filepath.Dir(p));if e!=nil{t.Fatal(e)}
+ if decodeHash(tr,decoder(t))==""{t.Fatal("valid rejected")}
+ tr.MD5="11111111111111111111111111111111"
+ if decodeHash(tr,decoder(t))!=""{t.Fatal("wrong MD5 accepted")}
 }

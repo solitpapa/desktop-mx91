@@ -279,7 +279,7 @@ func verifyCopyGate() throws {
     }
     var body: some View {
         VStack(alignment:.leading,spacing:12){
-            HStack {Text("FLAC Library Manager").font(.title2.bold());Spacer();Text("R6 • TEST • Copy only").foregroundStyle(.secondary)}
+            HStack {Text("FLAC Library Manager").font(.title2.bold());Spacer();Text("R7 • TEST • Copy only").foregroundStyle(.secondary)}
             HStack(alignment:.top){
                 VStack(alignment:.leading){
                     Text("Źródła (tylko odczyt)").font(.headline)
@@ -302,6 +302,17 @@ func verifyCopyGate() throws {
                 Spacer();Text("Wybrano: \(m.selection.count) • pominięte grupy: \(m.omittedGroups)")
                 Button("Kopiuj do MASTER…"){confirm=true}.disabled(m.busy || m.destination.isEmpty || m.selection.isEmpty)
             }
+            if let r=m.report,!r.errors.isEmpty{
+                HStack{
+                    Image(systemName:"exclamationmark.triangle.fill").foregroundStyle(.orange)
+                    Text("Błędy skanowania: \(r.errors.count) • nie wszystkie pliki można uwzględnić").font(.caption.bold())
+                    Spacer()
+                    Button("Kopiuj raport błędów"){
+                        NSPasteboard.general.clearContents()
+                        NSPasteboard.general.setString(r.errors.joined(separator:"\n"),forType:.string)
+                    }.controlSize(.small)
+                }
+            }
             HSplitView {
                 VStack(alignment:.leading,spacing:4){
                     HStack{
@@ -313,7 +324,7 @@ func verifyCopyGate() throws {
                             let entries=m.groups.filter{$0.category==cat}.sorted{($0.tracks.first?.displayTitle ?? "").localizedStandardCompare($1.tracks.first?.displayTitle ?? "") == .orderedAscending}
                             if !entries.isEmpty || !m.reviewsOnly {
                                 Section {
-                                    if expanded(cat).wrappedValue || !m.filter.isEmpty {
+                                    if expanded(cat).wrappedValue {
                                         ForEach(entries){g in
                                             HStack(spacing:8){
                                                 if showArtworks,let t=g.tracks.first(where:{m.selection.contains($0.path)}) ?? g.tracks.first {
@@ -331,7 +342,7 @@ func verifyCopyGate() throws {
                                         expanded(cat).wrappedValue.toggle()
                                     }label:{
                                         HStack{
-                                            Image(systemName:expanded(cat).wrappedValue || !m.filter.isEmpty ? "chevron.down" : "chevron.right")
+                                            Image(systemName:expanded(cat).wrappedValue ? "chevron.down" : "chevron.right")
                                             Text(cat.title).lineLimit(2);Spacer();Text("\(entries.count)")
                                         }.contentShape(Rectangle())
                                     }.buttonStyle(.plain)
@@ -348,7 +359,7 @@ func verifyCopyGate() throws {
                                 Button("Zatwierdź i przejdź dalej"){nextReview(after:g)}.disabled(m.busy || !g.tracks.contains{m.selection.contains($0.path)})
                             }
                             if g.tracks.filter({$0.integrity=="verified"}).count>=2 {
-                                Button("Porównaj widma i metadane…"){openComparison(g,initial:nil)}.disabled(m.busy)
+                                Button("Porównaj widma i metadane"){openComparison(g,initial:nil)}.disabled(m.busy)
                             }
                             ForEach(g.tracks){t in
                                 VStack(alignment:.leading,spacing:4){
@@ -356,7 +367,7 @@ func verifyCopyGate() throws {
                                         Text(t.artist+" – "+t.title).font(.headline)
                                     }.disabled(t.integrity != "verified" || m.busy)
                                     if g.recommended == t.path {
-                                        Text("Rekomendowana kopia • \(g.kind == "exact" ? "identyczne PCM, ranking metadanych i okładki" : g.kind == "quality" ? "porównanie próbek i głębi bitowej" : g.kind == "full" ? "potwierdzony fragment PCM" : "brak dopasowania w R6")").font(.caption).foregroundStyle(.green)
+                                        Text("Rekomendowana kopia • \(g.kind == "exact" ? "identyczne PCM, ranking metadanych i okładki" : g.kind == "quality" ? "porównanie próbek i głębi bitowej" : g.kind == "full" ? "potwierdzony fragment PCM" : "brak dopasowania w R7")").font(.caption).foregroundStyle(.green)
                                     }
                                     Text("Punktacja metadanych: \(t.metadataScore)/11").font(.caption).foregroundStyle(.secondary)
                                     HStack(alignment:.top,spacing:10){
@@ -366,7 +377,7 @@ func verifyCopyGate() throws {
                                             Text(t.path).font(.caption).foregroundStyle(.secondary).textSelection(.enabled).fixedSize(horizontal:false,vertical:true)
                                         }.frame(maxWidth:.infinity,alignment:.leading)
                                     }
-                                    Button("Widmo…"){openComparison(g,initial:t.path)}.disabled(m.busy || t.integrity != "verified")
+                                    Button("Widmo"){openComparison(g,initial:t.path)}.disabled(m.busy || t.integrity != "verified")
                                     Text("\(t.duration) • \(t.bits) bit / \(t.rate) Hz • \(t.channels) ch • \(Int(t.bitrate)) kb/s • PCM \(t.pcmRate) kb/s")
                                     Text("\(ByteCountFormatter.string(fromByteCount:t.size,countStyle:.file)) • okładka: \(t.cover ? "\(t.coverWidth)×\(t.coverHeight) (deklarowane)" : "brak") • lyrics: \(t.lyrics ? "tak" : "nie") • \(t.integrity)")
                                     Text(t.md5.allSatisfy{$0 == "0"} ? "MD5: brak w pliku (dekodowanie + SHA-256 PCM)" : "MD5: zapisane w STREAMINFO").font(.caption).foregroundStyle(.secondary)
@@ -424,10 +435,10 @@ func verifyCopyGate() throws {
                 Text(m.status).font(.caption).textSelection(.enabled)
                 if let r=m.report,!r.errors.isEmpty{DisclosureGroup("Błędy skanowania"){ForEach(Array(r.errors.enumerated()),id:\.offset){_,e in Text(e).font(.caption)}}}
             }.frame(maxHeight:90)
-            Text("R6: PCM, tagi, ISRC, porównanie głębi bitowej i dokładnych fragmentów brzegowych. Pozostałe przypadki: decyzja ręczna.").font(.caption).foregroundStyle(.secondary)
+            Text("R7: PCM, tagi, ISRC, porównanie głębi bitowej i dokładnych fragmentów brzegowych. Pozostałe przypadki: decyzja ręczna.").font(.caption).foregroundStyle(.secondary)
         }.padding(16).frame(minWidth:900,minHeight:580).confirmationDialog("Kopiowanie do MASTER",isPresented:$confirm){
-            if m.omittedGroups > 0 {
-                Button("Kopiuj mimo pominiętych grup"){m.copy()}
+            if m.omittedGroups > 0 || (m.report?.errors.count ?? 0)>0 {
+                Button("Kopiuj mimo pominiętych grup lub błędów"){m.copy()}
                 Button("Przejdź do weryfikacji"){m.reviewsOnly=true;showReview=true;m.selectedGroup=m.groups.first(where:{g in !g.tracks.contains{m.selection.contains($0.path)}})?.id}
             } else {Button("Kopiuj"){m.copy()}}
             Button("Anuluj",role:.cancel){}

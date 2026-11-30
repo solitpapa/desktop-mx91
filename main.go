@@ -3,6 +3,7 @@ import (
  "bufio"
  "context"
  "crypto/sha256"
+ "crypto/md5"
  "encoding/binary"
  "encoding/hex"
  "encoding/json"
@@ -38,6 +39,7 @@ type Track struct {
  Cover bool `json:"cover"`
  CoverWidth uint32 `json:"coverWidth"`
  CoverHeight uint32 `json:"coverHeight"`
+ coverPriority int
  Lyrics bool `json:"lyrics"`
  Integrity string `json:"integrity"`
 }
@@ -75,21 +77,29 @@ func parseTags(b []byte,t *Track)error{
   v,e:=c.field(binary.LittleEndian);if e!=nil{return e}
   k,s,ok:=strings.Cut(string(v),"=");if !ok||len(k)>128{continue}
   // Limit retained text independently of input file metadata size.
+  k=strings.ToUpper(k)
+  // Embedded artwork may be encoded in Vorbis comments instead of a native PICTURE.
+  // Never send megabytes of base64 through the track report or tag viewer.
+  if k=="METADATA_BLOCK_PICTURE"||k=="COVERART"{
+   applyPicture(t,commentPicture(k,s))
+   continue
+  }
   if len(s)>1<<20{return errors.New("oversized tag")}
-  k=strings.ToUpper(k);t.Tags[k]=append(t.Tags[k],s)
+  t.Tags[k]=append(t.Tags[k],s)
  }
  if c.p!=len(b){return errors.New("trailing comments")};return nil
 }
 func parsePicture(b []byte,t *Track)error{
- c:=cursor{b:b};o:=binary.BigEndian
- typ,e:=c.num(o);if e!=nil{return e}
- mime,e:=c.field(o);if e!=nil{return e}
- if _,e=c.field(o);e!=nil{return e}
- w,e:=c.num(o);if e!=nil{return e};h,e:=c.num(o);if e!=nil{return e}
- if _,e=c.take(8);e!=nil{return e}
- image,e:=c.field(o);if e!=nil||c.p!=len(b){return errors.New("invalid picture")}
- if typ==3&&string(mime)!="-->"&&len(image)>0&&uint64(w)*uint64(h)>uint64(t.CoverWidth)*uint64(t.CoverHeight){t.Cover=true;t.CoverWidth=w;t.CoverHeight=h}
+ pic,e:=pictureData(b);if e!=nil{return e}
+ applyPicture(t,pic)
  return nil
+}
+func applyPicture(t *Track,pic ArtworkResult){
+ if len(pic.Data)==0{return}
+ area:=uint64(pic.Width)*uint64(pic.Height)
+ if !t.Cover||pic.priority>t.coverPriority||(pic.priority==t.coverPriority&&area>uint64(t.CoverWidth)*uint64(t.CoverHeight)){
+  t.Cover=true;t.CoverWidth=uint32(pic.Width);t.CoverHeight=uint32(pic.Height);t.coverPriority=pic.priority
+ }
 }
 func inspect(path,root string)(Track,error){
  t:=Track{Path:path,Root:root,Tags:map[string][]string{},Integrity:"unverified"}
@@ -157,8 +167,12 @@ func decodeHash(t Track,decoder string)string{
  cmd:=exec.CommandContext(ctx,decoder,"--decode","--stdout","--force-raw-format","--endian=little","--sign=signed","--silent","--","-")
  cmd.Env=[]string{"PATH=/usr/bin:/bin","LC_ALL=C","LANG=C"};cmd.Stdin=f;cmd.Stderr=diag
  pipe,e:=cmd.StdoutPipe();if e!=nil{return ""};if e=cmd.Start();e!=nil{return ""}
- expected:=int64(t.Samples)*int64(t.Channels)*int64((t.Bits+7)/8);h:=sha256.New();n,e:=io.Copy(h,io.LimitReader(pipe,expected+1))
- if n!=expected||e!=nil{cancel()};if err:=cmd.Wait();err!=nil||n!=expected||e!=nil||!diag.ok(){return ""};return hex.EncodeToString(h.Sum(nil))
+ expected:=int64(t.Samples)*int64(t.Channels)*int64((t.Bits+7)/8);h:=sha256.New();m:=md5.New();n,e:=io.Copy(io.MultiWriter(h,m),io.LimitReader(pipe,expected+1))
+ if n!=expected||e!=nil{cancel()};if err:=cmd.Wait();err!=nil||n!=expected||e!=nil||!diag.ok(){return ""}
+ // FLAC STREAMINFO MD5 is over signed, little-endian interleaved PCM.
+ // Check it independently in the same full decode, not with a second decode.
+ if t.MD5!=strings.Repeat("0",32)&&t.MD5!=hex.EncodeToString(m.Sum(nil)){return ""}
+ return hex.EncodeToString(h.Sum(nil))
 }
 func first(t Track,k string)string{if a:=t.Tags[k];len(a)>0{return a[0]};return ""}
 func norm(s string)string{return strings.Join(strings.FieldsFunc(strings.ToLower(s),func(r rune)bool{return !unicode.IsLetter(r)&&!unicode.IsNumber(r)})," ")}
@@ -241,7 +255,10 @@ func scanWithProgress(roots []string,decoder string,notify func(ScanProgress))Re
   p,root:=item.path,item.root
   notify(ScanProgress{Phase:"verify",Done:i,Total:r.Count,Current:p})
   t,e:=inspect(p,root);if e!=nil{r.Errors=append(r.Errors,p+": "+e.Error());continue}
-  t.Integrity=verify(p,decoder);if t.Integrity=="verified"{t.PCMSHA=decodeHash(t,decoder);if t.PCMSHA==""{t.Integrity="failed"}}
+  if decoder!=""{
+   t.PCMSHA=decodeHash(t,decoder)
+   if t.PCMSHA!=""{t.Integrity="verified"}else{t.Integrity="failed"}
+  }
   st,e:=os.Lstat(p);if e!=nil||st.Size()!=t.Size||st.ModTime().UnixNano()!=t.Modified{t.Integrity="failed";t.PCMSHA=""}
   ts=append(ts,t)
  }
