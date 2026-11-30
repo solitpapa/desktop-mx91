@@ -126,19 +126,39 @@ func inspect(path,root string)(Track,error){
  t.Lyrics=len(t.Tags["LYRICS"])+len(t.Tags["UNSYNCEDLYRICS"])+len(t.Tags["SYNCEDLYRICS"])>0
  return t,nil
 }
+// FLAC may legitimately have no STREAMINFO MD5. Feed via stdin so diagnostics
+// cannot contain a filename controlled by untrusted metadata. Permit only the
+// exact upstream absent-MD5 warning; any other diagnostic fails closed.
+type diagnostics struct{ text strings.Builder; overflow bool }
+func(d *diagnostics) Write(p []byte)(int,error){
+ if d.text.Len()+len(p)>4096{d.overflow=true;return len(p),nil}
+ _,_=d.text.Write(p);return len(p),nil
+}
+func(d *diagnostics) ok()bool{
+ if d.overflow{return false}
+ v:=strings.TrimSpace(d.text.String())
+ return v==""||v=="-: WARNING, cannot check MD5 signature since it was unset in the STREAMINFO"
+}
 func verify(path,decoder string)string{
  if decoder==""{return "unverified"}
+ f,e:=os.Open(path);if e!=nil{return "failed"};defer f.Close()
  ctx,cancel:=context.WithTimeout(context.Background(),3*time.Minute);defer cancel()
- cmd:=exec.CommandContext(ctx,decoder,"--test","--silent","--warnings-as-errors","--",path);cmd.Stdout=io.Discard;cmd.Stderr=io.Discard
- if e:=cmd.Run();e!=nil{if ctx.Err()!=nil{return "timeout"};return "failed"};return "verified"
+ diag:=&diagnostics{}
+ cmd:=exec.CommandContext(ctx,decoder,"--test","--silent","--","-")
+ cmd.Env=[]string{"PATH=/usr/bin:/bin","LC_ALL=C","LANG=C"};cmd.Stdin=f;cmd.Stdout=io.Discard;cmd.Stderr=diag
+ if e:=cmd.Run();e!=nil{if ctx.Err()!=nil{return "timeout"};return "failed"}
+ if !diag.ok(){return "failed"};return "verified"
 }
 func decodeHash(t Track,decoder string)string{
  if decoder==""{return ""}
+ f,e:=os.Open(t.Path);if e!=nil{return ""};defer f.Close()
  ctx,cancel:=context.WithTimeout(context.Background(),3*time.Minute);defer cancel()
- cmd:=exec.CommandContext(ctx,decoder,"--decode","--stdout","--force-raw-format","--endian=little","--sign=signed","--silent","--warnings-as-errors","--",t.Path)
- pipe,e:=cmd.StdoutPipe();if e!=nil{return ""};cmd.Stderr=io.Discard;if e=cmd.Start();e!=nil{return ""}
+ diag:=&diagnostics{}
+ cmd:=exec.CommandContext(ctx,decoder,"--decode","--stdout","--force-raw-format","--endian=little","--sign=signed","--silent","--","-")
+ cmd.Env=[]string{"PATH=/usr/bin:/bin","LC_ALL=C","LANG=C"};cmd.Stdin=f;cmd.Stderr=diag
+ pipe,e:=cmd.StdoutPipe();if e!=nil{return ""};if e=cmd.Start();e!=nil{return ""}
  expected:=int64(t.Samples)*int64(t.Channels)*int64((t.Bits+7)/8);h:=sha256.New();n,e:=io.Copy(h,io.LimitReader(pipe,expected+1))
- if n!=expected||e!=nil{cancel()};if err:=cmd.Wait();err!=nil||n!=expected||e!=nil{return ""};return hex.EncodeToString(h.Sum(nil))
+ if n!=expected||e!=nil{cancel()};if err:=cmd.Wait();err!=nil||n!=expected||e!=nil||!diag.ok(){return ""};return hex.EncodeToString(h.Sum(nil))
 }
 func first(t Track,k string)string{if a:=t.Tags[k];len(a)>0{return a[0]};return ""}
 func norm(s string)string{return strings.Join(strings.FieldsFunc(strings.ToLower(s),func(r rune)bool{return !unicode.IsLetter(r)&&!unicode.IsNumber(r)})," ")}
@@ -184,6 +204,15 @@ func group(tracks []Track)[]Group{
 }
 func realDir(s string)(string,error){p,e:=filepath.Abs(s);if e!=nil{return "",e};r,e:=filepath.EvalSymlinks(p);if e!=nil{return "",e};st,e:=os.Stat(r);if e!=nil||!st.IsDir(){return "",errors.New("not a directory")};return r,nil}
 func within(base,p string)bool{r,e:=filepath.Rel(base,p);return e==nil&&r!=".."&&!strings.HasPrefix(r,".."+string(os.PathSeparator))}
+// Compare filesystem identities as well as strings, including APFS case aliases.
+func directoryAncestor(base,p string) bool{
+ ref,e:=os.Stat(base);if e!=nil{return true}
+ for {
+  current,e:=os.Stat(p);if e!=nil{return true}
+  if os.SameFile(ref,current){return true}
+  parent:=filepath.Dir(p);if parent==p{return false};p=parent
+ }
+}
 func scan(roots []string,decoder string)Report{
  r:=Report{Groups:[]Group{},Errors:[]string{}};ts:=[]Track{};seen:=map[string]bool{}
  for _,s:=range roots{
@@ -213,7 +242,7 @@ func copyOne(t Track,roots []string,dst,decoder string)error{
  name:=strings.TrimSuffix(filepath.Base(real),filepath.Ext(real));a,b:=strings.Join(before.Tags["ARTIST"],", "),first(before,"TITLE");if a!=""&&b!=""{name=a+" - "+b};name=safeName(name)
  target:=filepath.Join(dst,name+".flac")
  // An existing exact file is already complete; never overwrite. Different versions get a deterministic suffix.
- if st,e:=os.Lstat(target);e==nil{if st.Mode().IsRegular(){if old,e:=inspect(target,dst);e==nil&&old.FileSHA==before.FileSHA{return nil}};target=filepath.Join(dst,name+" ["+before.AudioSHA[:12]+"].flac")}
+ if st,e:=os.Lstat(target);e==nil{if st.Mode().IsRegular(){if old,e:=inspect(target,dst);e==nil&&old.FileSHA==before.FileSHA{return nil}};target=filepath.Join(dst,name+" ["+before.AudioSHA[:12]+"].flac");if st,e:=os.Lstat(target);e==nil&&st.Mode().IsRegular(){if old,e:=inspect(target,dst);e==nil&&old.FileSHA==before.FileSHA{return nil}}}
  in,e:=os.Open(real);if e!=nil{return e};defer in.Close()
  tmp,e:=os.CreateTemp(dst,".flac-master-*");if e!=nil{return e};temp:=tmp.Name();defer os.Remove(temp)
  _,e=io.Copy(tmp,in);if e==nil{e=tmp.Sync()};ce:=tmp.Close();if e==nil{e=ce};if e!=nil{return e}
@@ -223,7 +252,7 @@ func copyOne(t Track,roots []string,dst,decoder string)error{
 }
 func copyJob(j Job,decoder string)[]string{
  errs:=[]string{};dst,e:=realDir(j.Destination);if e!=nil{return []string{e.Error()}}
- roots:=[]string{};for _,s:=range j.Roots{r,e:=realDir(s);if e!=nil{return []string{e.Error()}};if within(r,dst)||within(dst,r){return []string{"source and destination overlap"}};roots=append(roots,r)}
+ roots:=[]string{};for _,s:=range j.Roots{r,e:=realDir(s);if e!=nil{return []string{e.Error()}};if within(r,dst)||within(dst,r)||directoryAncestor(r,dst)||directoryAncestor(dst,r){return []string{"source and destination overlap"}};roots=append(roots,r)}
  for _,t:=range j.Tracks{if e=copyOne(t,roots,dst,decoder);e!=nil{errs=append(errs,t.Path+": "+e.Error())}};return errs
 }
 func main(){
