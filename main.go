@@ -12,12 +12,21 @@ import (
  "io"
  "os"
  "os/exec"
+ "os/signal"
+ "syscall"
  "path/filepath"
  "sort"
  "strings"
  "time"
  "unicode"
 )
+// Set once in the CLI for scan commands only, before any work begins.
+var operationContext=context.Background()
+type cancelReader struct{r io.Reader}
+func(c cancelReader)Read(p []byte)(int,error){
+ if e:=operationContext.Err();e!=nil{return 0,e}
+ return c.r.Read(p)
+}
 const metadataLimit=64<<20
 type Track struct {
  Path string `json:"path"`
@@ -110,7 +119,7 @@ func inspect(path,root string)(Track,error){
  t.Size=st.Size();t.Modified=st.ModTime().UnixNano()
  f,e:=os.Open(path);if e!=nil{return t,e};defer f.Close()
  opened,e:=f.Stat();if e!=nil||!os.SameFile(st,opened){return t,errors.New("file changed")}
- whole:=sha256.New();r:=bufio.NewReaderSize(io.TeeReader(f,whole),128<<10)
+ whole:=sha256.New();r:=bufio.NewReaderSize(io.TeeReader(cancelReader{f},whole),128<<10)
  b,e:=readN(r,4);if e!=nil||string(b)!="fLaC"{return t,errors.New("not native FLAC")}
  off:=int64(4);stream,comments:=false,false
  for blocks:=0;;blocks++{
@@ -155,7 +164,7 @@ func(d *diagnostics) ok()bool{
 func verify(path,decoder string)string{
  if decoder==""{return "unverified"}
  f,e:=os.Open(path);if e!=nil{return "failed"};defer f.Close()
- ctx,cancel:=context.WithTimeout(context.Background(),3*time.Minute);defer cancel()
+ ctx,cancel:=context.WithTimeout(operationContext,3*time.Minute);defer cancel()
  diag:=&diagnostics{}
  cmd:=exec.CommandContext(ctx,decoder,"--test","--silent","--","-")
  cmd.Env=[]string{"PATH=/usr/bin:/bin","LC_ALL=C","LANG=C"};cmd.Stdin=f;cmd.Stdout=io.Discard;cmd.Stderr=diag
@@ -165,7 +174,7 @@ func verify(path,decoder string)string{
 func decodeHash(t Track,decoder string)string{
  if decoder==""{return ""}
  f,e:=os.Open(t.Path);if e!=nil{return ""};defer f.Close()
- ctx,cancel:=context.WithTimeout(context.Background(),3*time.Minute);defer cancel()
+ ctx,cancel:=context.WithTimeout(operationContext,3*time.Minute);defer cancel()
  diag:=&diagnostics{}
  cmd:=exec.CommandContext(ctx,decoder,"--decode","--stdout","--force-raw-format","--endian=little","--sign=signed","--silent","--","-")
  cmd.Env=[]string{"PATH=/usr/bin:/bin","LC_ALL=C","LANG=C"};cmd.Stdin=f;cmd.Stderr=diag
@@ -235,6 +244,9 @@ type ScanProgress struct {
  Done int `json:"done"`
  Total int `json:"total"`
  Current string `json:"current"`
+ Files int `json:"files"`
+ Groups int `json:"groups"`
+ Errors int `json:"errors"`
 }
 type scanItem struct{path,root string}
 func scan(roots []string,decoder string)Report{return scanWithProgress(roots,decoder,nil)}
@@ -258,35 +270,42 @@ func scanMode(roots []string,decoder string,notify func(ScanProgress),shallow bo
  items:=[]scanItem{}
  notify(ScanProgress{Phase:"discover"})
  for _,s:=range roots{
+  if operationContext.Err()!=nil{return r}
   root,e:=realDir(s);if e!=nil{r.Errors=append(r.Errors,s+": "+e.Error());continue}
   e=filepath.WalkDir(root,func(p string,d os.DirEntry,e error)error{
+   if err:=operationContext.Err();err!=nil{return err}
    if e!=nil{r.Errors=append(r.Errors,p+": "+e.Error());return nil}
    if d.IsDir()&&p!=root&&(shallow||d.Name()==quarantineName){return filepath.SkipDir}
    if d.Type()&os.ModeSymlink!=0||d.IsDir()||!strings.EqualFold(filepath.Ext(p),".flac")||seen[p]{return nil}
    seen[p]=true
    if appleDoubleSidecar(p){r.IgnoredAppleDouble++;return nil}
    items=append(items,scanItem{p,root})
-   notify(ScanProgress{Phase:"discover",Done:len(items),Current:p})
+   notify(ScanProgress{Phase:"discover",Done:len(items),Current:p,Files:len(items),Errors:len(r.Errors)})
    return nil
   });if e!=nil{r.Errors=append(r.Errors,e.Error())}
  }
  r.Count=len(items)
  for i,item:=range items{
+  if operationContext.Err()!=nil{return r}
   p,root:=item.path,item.root
-  notify(ScanProgress{Phase:"verify",Done:i,Total:r.Count,Current:p})
+  notify(ScanProgress{Phase:"verify",Done:i,Total:r.Count,Current:p,Files:r.Count,Errors:len(r.Errors)})
   t,e:=inspect(p,root);if e!=nil{r.Errors=append(r.Errors,p+": "+e.Error());continue}
   if decoder!=""{
    t.PCMSHA=decodeHash(t,decoder)
    if t.PCMSHA!=""{t.Integrity="verified"}else{t.Integrity="failed"}
   }
+  if operationContext.Err()!=nil{return r}
   st,e:=os.Lstat(p);if e!=nil||st.Size()!=t.Size||st.ModTime().UnixNano()!=t.Modified{t.Integrity="failed";t.PCMSHA=""}
   ts=append(ts,t)
  }
- notify(ScanProgress{Phase:"verify",Done:r.Count,Total:r.Count})
- notify(ScanProgress{Phase:"grouping"})
+ if operationContext.Err()!=nil{return r}
+ notify(ScanProgress{Phase:"verify",Done:r.Count,Total:r.Count,Files:r.Count,Errors:len(r.Errors)})
+ notify(ScanProgress{Phase:"grouping",Files:r.Count,Errors:len(r.Errors)})
  gs:=group(ts)
- r.Groups=refineGroupsWithProgress(gs,decoder,notify)
- notify(ScanProgress{Phase:"complete",Done:r.Count,Total:r.Count})
+ if operationContext.Err()!=nil{return r}
+ r.Groups=refineGroupsWithProgress(gs,decoder,func(p ScanProgress){p.Files=r.Count;p.Groups=len(gs);p.Errors=len(r.Errors);notify(p)})
+ if operationContext.Err()!=nil{return r}
+ notify(ScanProgress{Phase:"complete",Done:r.Count,Total:r.Count,Files:r.Count,Groups:len(r.Groups),Errors:len(r.Errors)})
  return r
 }
 // Bound UI updates, never hide phase transitions or completion.
@@ -328,7 +347,11 @@ func copyJob(j Job,decoder string)[]string{
 func main(){
  if len(os.Args)!=2{fmt.Fprintln(os.Stderr,"scan | copy");os.Exit(2)}
  decoder:="";self,e:=os.Executable();if e==nil{p:=filepath.Join(filepath.Dir(self),"flac-verifier");if s,e:=os.Lstat(p);e==nil&&s.Mode().IsRegular()&&s.Mode().Perm()&0111!=0{decoder=p}}
+ if os.Args[1]=="scan"||os.Args[1]=="scan-clean"{
+  ctx,stop:=signal.NotifyContext(context.Background(),os.Interrupt,syscall.SIGTERM);defer stop();operationContext=ctx
+ }
  var j Job;if e:=json.NewDecoder(io.LimitReader(os.Stdin,256<<20)).Decode(&j);e!=nil{fmt.Fprintln(os.Stderr,e);os.Exit(2)}
  enc:=json.NewEncoder(os.Stdout);switch os.Args[1]{case "scan":e=enc.Encode(scanWithProgress(j.Roots,decoder,scanReporter(os.Stderr)));case "scan-clean":e=enc.Encode(scanMode(j.Roots,decoder,scanReporter(os.Stderr),true));case "clean-stage":e=enc.Encode(stageCleanup(j,decoder,scanReporter(os.Stderr)));case "clean-check":e=enc.Encode(checkCleanup(j,decoder,false));case "clean-permanent":e=enc.Encode(checkCleanup(j,decoder,true));case "clean-undo":e=enc.Encode(undoCleanup(j));case "clean-restore-trash":e=enc.Encode(recoverTrash(j));case "copy":e=enc.Encode(copyJob(j,decoder));case "spectrum":e=enc.Encode(analyzeSpectra(j,decoder));case "artwork":e=enc.Encode(readArtwork(j));default:e=errors.New("unknown action")}
+ if operationContext.Err()!=nil{os.Exit(130)}
  if e!=nil{fmt.Fprintln(os.Stderr,e);os.Exit(1)}
 }

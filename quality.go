@@ -22,7 +22,7 @@ type pcmStream struct {
 }
 func openPCM(t Track,decoder string)(*pcmStream,error){
  f,e:=os.Open(t.Path);if e!=nil{return nil,e}
- ctx,cancel:=context.WithTimeout(context.Background(),3*time.Minute)
+ ctx,cancel:=context.WithTimeout(operationContext,3*time.Minute)
  d:=&diagnostics{}
  cmd:=exec.CommandContext(ctx,decoder,"--decode","--stdout","--force-raw-format","--endian=little","--sign=signed","--silent","--","-")
  cmd.Env=[]string{"PATH=/usr/bin:/bin","LC_ALL=C","LANG=C"};cmd.Stdin=f;cmd.Stderr=d
@@ -110,6 +110,7 @@ func refineGroups(gs []Group,decoder string)[]Group{return refineGroupsWithProgr
 func refineGroupsWithProgress(gs []Group,decoder string,notify func(ScanProgress))[]Group{
  if notify==nil{notify=func(ScanProgress){}}
  for i:=range gs{
+  if operationContext.Err()!=nil{return gs}
   g:=&gs[i]
   current:="";if len(g.Tracks)>0{current=g.Tracks[0].Path}
   notify(ScanProgress{Phase:"compare",Done:i,Total:len(gs),Current:current})

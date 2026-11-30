@@ -1,7 +1,7 @@
 import SwiftUI
 import AppKit
 
-enum WorkMode:String,Sendable {case copy,clean}
+enum WorkMode:String,Hashable,Sendable {case copy,clean}
 enum RemovalMethod:String,CaseIterable,Identifiable,Sendable{
     case trash="Przenieś do Kosza macOS", quarantine="Przenieś do kwarantanny", permanent="Usuń trwale"
     var id:String{rawValue}
@@ -27,12 +27,18 @@ struct SelectionMark:View{
 }
 @MainActor extension Model{
     func invalidateReport(){
-        report=nil;selection=[];cleanupEnabled=[];savedChoices=[:];selectedGroup=nil;scanProgress=nil;cleanupProgress=nil;copyTotal=0
+        report=nil;selection=[];cleanupEnabled=[];savedChoices=[:];selectedGroup=nil;scanProgress=nil;cleanupProgress=nil;copyTotal=0;scanCancelled=false;needsRescan=false
     }
     func changeMode(_ value:WorkMode){
         guard !busy,value != mode else{return}
-        mode=value;roots=[];destination="";filter="";reviewsOnly=false;invalidateReport()
-        status=value == .clean ? "Wybierz jeden folder do uporządkowania." : "Wskaż foldery źródłowe."
+        modeStates[mode]=ModeState(self)
+        mode=value
+        if let saved=modeStates.removeValue(forKey:value){saved.restore(to:self)}
+        else{
+            roots=[];destination="";filter="";reviewsOnly=false;invalidateReport()
+            removalMethod = .trash;expandedSections=[.review,.duplicates];showArtworks=true
+            status=value == .clean ? "Wybierz jeden folder do uporządkowania." : "Wskaż foldery źródłowe."
+        }
     }
     func category(_ g:Group)->GroupCategory{
         if mode == .clean {
@@ -141,7 +147,7 @@ struct SelectionMark:View{
     var removeCount:Int{plans.reduce(0){$0+$1.remove.count}}
     var removeBytes:Int64{plans.flatMap(\.remove).reduce(Int64(0)){$0+$1.size}}
     func runCleanup(){
-        guard !busy,mode == .clean,roots.count==1,report?.errors.isEmpty==true,!plans.isEmpty else{return}
+        guard !busy,!needsRescan,mode == .clean,roots.count==1,report?.errors.isEmpty==true,!plans.isEmpty else{return}
         let j=Job(roots:roots,destination:"",tracks:[],cleanup:plans)
         let method=removalMethod,id=UUID()
         cleanupID=id;busy=true;copyTotal=0;scanProgress=nil;cleanupProgress=ScanProgress(phase:"compare",done:0,total:j.cleanup?.count ?? 0,current:"")
@@ -174,7 +180,7 @@ struct SelectionMark:View{
                 let audit=URL(fileURLWithPath:staged.batch).deletingLastPathComponent().appendingPathComponent(URL(fileURLWithPath:staged.batch).lastPathComponent+"-report.json").path
                 status=message+"\nRaport operacji: "+(staged.batch.isEmpty ? "nie utworzono":audit)
             }catch{status="Operacja przerwana: "+error.localizedDescription+"\nSprawdź kwarantannę przed ponowieniem."}
-            cleanupID=nil;cleanupProgress=nil;busy=false;invalidateReport()
+            cleanupID=nil;cleanupProgress=nil;busy=false;markOtherModeStale();invalidateReport()
         }
     }
     func openQuarantine(){
@@ -209,7 +215,7 @@ struct SelectionMark:View{
                     status="Nie przywrócono plików. "+r.errors.joined(separator:"\n")
                     if !fromTrash{status+="\nJeśli użyto Kosza macOS, wybierz „Przywróć z Kosza…”."}
                 }else{status="Przywrócono \(r.done) plików. "+r.errors.joined(separator:"\n")+"\nRaport: "+r.batch}
-                if r.done>0{invalidateReport()}
+                if r.done>0{markOtherModeStale();invalidateReport()}
             }catch{status=error.localizedDescription}
             busy=false
         }

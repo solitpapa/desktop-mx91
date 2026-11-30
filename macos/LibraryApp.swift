@@ -54,6 +54,7 @@ struct Job: Codable, Sendable {
 struct EngineError: LocalizedError { let message: String; var errorDescription: String? { message } }
 struct ScanProgress: Codable, Sendable {
     let phase:String, done:Int, total:Int, current:String
+    var files:Int?=nil, groups:Int?=nil, errors:Int?=nil
     var title:String {
         switch phase {
         case "discover": return "1/3 • Wyszukiwanie plików FLAC"
@@ -78,7 +79,7 @@ final class ScanRecorder: @unchecked Sendable {
     func append(_ value:ScanProgress){lock.lock();defer{lock.unlock()};events.append(value)}
     func snapshot()->[ScanProgress]{lock.lock();defer{lock.unlock()};return events}
 }
-func engine<T: Decodable & Sendable>(_ action: String, _ job: Job, as type: T.Type, progress:(@Sendable (ScanProgress)->Void)?=nil) throws -> T {
+func engine<T: Decodable & Sendable>(_ action: String, _ job: Job, as type: T.Type, progress:(@Sendable (ScanProgress)->Void)?=nil, cancellation:ScanCancellation?=nil) throws -> T {
     guard let exe = Bundle.main.executableURL?.deletingLastPathComponent().appendingPathComponent("flac-engine"),
           FileManager.default.isExecutableFile(atPath: exe.path) else { throw EngineError(message:"Brak silnika") }
     let fm = FileManager.default
@@ -95,7 +96,8 @@ func engine<T: Decodable & Sendable>(_ action: String, _ job: Job, as type: T.Ty
     process.standardInput=ih; process.standardOutput=oh
     let progressPipe=progress == nil ? nil : Pipe()
     if let pipe=progressPipe {process.standardError=pipe} else {process.standardError=FileHandle.nullDevice}
-    try process.run()
+    if let cancellation=cancellation{try cancellation.launch(process)}else{try process.run()}
+    defer{cancellation?.finish()}
     if let pipe=progressPipe,let progress=progress {
         try? pipe.fileHandleForWriting.close()
         defer {try? pipe.fileHandleForReading.close()}
@@ -117,6 +119,7 @@ func engine<T: Decodable & Sendable>(_ action: String, _ job: Job, as type: T.Ty
         }
     }
     process.waitUntilExit()
+    if cancellation?.isCancelled == true{throw CancellationError()}
     guard process.terminationStatus==0 else { throw EngineError(message:"Silnik zakończył pracę błędem \(process.terminationStatus)") }
     return try JSONDecoder().decode(type,from:Data(contentsOf:output))
 }
@@ -168,6 +171,14 @@ func verifyCopyGate() throws {
     @Published var reviewsOnly=false
     @Published var scanProgress:ScanProgress?
     private var scanID:UUID?
+    private var scanCancellation:ScanCancellation?
+    @Published var scanning=false
+    @Published var cancellingScan=false
+    @Published var scanCancelled=false
+    @Published var needsRescan=false
+    @Published var expandedSections:Set<GroupCategory>=[.review,.duplicates]
+    @Published var showArtworks=true
+    var modeStates:[WorkMode:ModeState]=[:]
     @Published var copyGate = CopyGate()
     @Published var copyTotal=0
     @Published var copyDone=0
@@ -198,30 +209,41 @@ func verifyCopyGate() throws {
     func scan(){
         guard !busy else{return}
         let id=UUID();scanID=id
+        let cancellation=ScanCancellation();scanCancellation=cancellation;scanning=true;cancellingScan=false;scanCancelled=false
         scanProgress=ScanProgress(phase:"discover",done:0,total:0,current:"")
         let j=Job(roots:roots,destination:destination,tracks:[])
         copyTotal=0;copyDone=0;copyVerified=0;copyErrors=0;copyCurrent=""
-        busy=true;status="Skanowanie i dekodowanie kontrolne…";report=nil;selection=[];selectedGroup=nil;cleanupEnabled=[];savedChoices=[:];cleanupProgress=nil
+        busy=true;status="Skanowanie i dekodowanie kontrolne…";cleanupProgress=nil
         let action=mode == .clean ? "scan-clean" : "scan"
         Task {
             do {
                 let receive: @Sendable (ScanProgress)->Void = { [weak self] event in
                     Task { @MainActor in
-                        guard let self=self,self.scanID==id else{return}
+                        guard let self=self,self.scanID==id,!self.cancellingScan else{return}
                         self.scanProgress=event
                     }
                 }
-                let r=try await Task.detached(priority:.utility){try engine(action,j,as:Report.self,progress:receive)}.value
-                scanID=nil
-                scanProgress=ScanProgress(phase:"complete",done:r.count,total:r.count,current:"")
+                let r=try await Task.detached(priority:.utility){try engine(action,j,as:Report.self,progress:receive,cancellation:cancellation)}.value
+                guard !cancellation.isCancelled else{throw CancellationError()}
+                needsRescan=false
+                scanProgress=ScanProgress(phase:"complete",done:r.count,total:r.count,current:"",files:r.count,groups:r.groups.count,errors:r.errors.count)
                 report=r;initializeSelections(r);selectedGroup=r.groups.first(where:{category($0) == .review})?.id ?? r.groups.first?.id
                 status="Przeskanowano \(r.count) plików; grupy: \(r.groups.count); błędy: \(r.errors.count); ręczna kontrola: \(r.groups.filter{$0.kind == "review"}.count). Pominięte techniczne AppleDouble: \(r.ignoredAppleDouble)."
-            } catch {scanID=nil;scanProgress=nil;status=error.localizedDescription}
-            busy=false
+            } catch {
+                if cancellation.isCancelled{
+                    scanCancelled=true
+                    status=report == nil ? "Skanowanie anulowane. Brak kompletnego wyniku." : "Skanowanie anulowane. Zachowano ostatni kompletny wynik i zaznaczenia."
+                }else{scanCancelled=true;status="Skanowanie przerwane: "+error.localizedDescription}
+            }
+            scanID=nil;scanCancellation=nil;scanning=false;cancellingScan=false;busy=false
         }
     }
+    func cancelScan(){
+        guard scanning,!cancellingScan else{return}
+        cancellingScan=true;status="Anulowanie skanowania…";scanCancellation?.cancel()
+    }
     func copy(){
-        guard !busy,mode == .copy else {return}
+        guard !busy,!needsRescan,mode == .copy else {return}
         let ts=report?.groups.flatMap{$0.tracks}.filter{selection.contains($0.path)} ?? []
         guard !ts.isEmpty,!destination.isEmpty else {return}
         let sourceRoots=roots, target=destination
@@ -276,7 +298,7 @@ func verifyCopyGate() throws {
     @State private var confirmTrashUndo=false
     @State private var permanentText=""
     @StateObject private var comparison=ComparisonWindow()
-    @AppStorage("showArtworks") private var showArtworks=true
+    private var showArtworks:Bool {m.showArtworks}
     func openComparison(_ group:Group,initial:String?){
         let openedMode=m.mode
         let request=SpectrumRequest(tracks:group.tracks,roots:m.roots,initial:initial,chosen:m.selection,showArt:showArtworks,cleaning:openedMode == .clean)
@@ -291,44 +313,71 @@ func verifyCopyGate() throws {
             return true
         }
     }
-    @AppStorage("showReview") private var showReview=true
-    @AppStorage("showDuplicates") private var showDuplicates=true
-    @AppStorage("showUnique") private var showUnique=false
-    @AppStorage("showDamaged") private var showDamaged=false
     func expanded(_ cat:GroupCategory)->Binding<Bool>{
-        switch cat {
-        case .review:return $showReview
-        case .duplicates:return $showDuplicates
-        case .unique:return $showUnique
-        case .damaged:return $showDamaged
-        }
+        Binding(get:{m.expandedSections.contains(cat)},set:{if $0{m.expandedSections.insert(cat)}else{m.expandedSections.remove(cat)}})
     }
-    func setExpanded(_ value:Bool){showReview=value;showDuplicates=value;showUnique=value;showDamaged=value}
+    func setExpanded(_ value:Bool){m.expandedSections=value ? Set(GroupCategory.allCases):[]}
+    @ViewBuilder func scanBanner(_ p:ScanProgress)->some View{
+        VStack(alignment:.leading,spacing:8){
+            HStack{
+                Image(systemName:m.scanCancelled ? "stop.circle" : m.scanning ? "waveform.path" : "checkmark.circle.fill")
+                    .font(.title2).foregroundStyle(m.scanCancelled ? Color.orange : m.scanning ? Color.accentColor : Color.green)
+                VStack(alignment:.leading,spacing:3){
+                    Text(m.cancellingScan ? "Anulowanie analizy…" : m.scanCancelled ? "Analiza przerwana" : p.title).font(.headline)
+                    if !p.current.isEmpty{Text(URL(fileURLWithPath:p.current).lastPathComponent).font(.caption).lineLimit(1).truncationMode(.middle)}
+                }
+                Spacer()
+                Text(p.countLabel).monospacedDigit().font(.callout)
+                if m.scanning{
+                    Button{m.cancelScan()}label:{Label("Anuluj analizę",systemImage:"stop.fill")}
+                        .buttonStyle(.bordered).tint(.red).disabled(m.cancellingScan)
+                }
+            }
+            if p.determinate{ProgressView(value:Double(p.done),total:Double(max(1,p.total)))}
+            else if m.scanning && !m.cancellingScan{ProgressView().progressViewStyle(.linear)}
+            else{ProgressView(value:0,total:1)}
+            HStack{
+                Text("Pliki: \(p.files ?? 0)")
+                if let groups=p.groups,p.phase=="compare" || p.phase=="complete"{Text("Grupy: \(groups)")}else{Text("Grupy: —")}
+                Text("Błędy odczytu: \(p.errors ?? 0)")
+                Spacer()
+                if m.scanning && m.report != nil{Text("Ostatni kompletny wynik zachowany")}
+            }.font(.caption).foregroundStyle(.secondary)
+        }.panelStyle(selected:m.scanning)
+    }
     func nextReview(after g:Group){
         let candidates=m.groups.filter{m.category($0) == .review && !m.isIncluded($0)}
         if let n=candidates.first(where:{$0.id != g.id}){m.selectedGroup=n.id}
     }
     var body: some View {
         VStack(alignment:.leading,spacing:12){
-            HStack {Text("FLAC Library Manager").font(.title2.bold());Spacer();Text("R10 • TEST").foregroundStyle(.secondary)}
+            HStack(spacing:10){
+                Image(nsImage:NSApp.applicationIconImage).resizable().frame(width:36,height:36)
+                VStack(alignment:.leading,spacing:2){
+                    Text("FLAC Library Manager").font(.title2.bold())
+                    Text("Biblioteka audio • bez zmian danych PCM").font(.caption).foregroundStyle(.secondary)
+                }
+                Spacer()
+                Text("R11 • TEST").font(.caption.monospaced()).foregroundStyle(.secondary)
+            }
             Picker("Tryb pracy",selection:Binding(get:{m.mode},set:{m.changeMode($0)})){
                 Text("Kopiowanie do MASTER").tag(WorkMode.copy)
                 Text("Usuwanie duplikatów").tag(WorkMode.clean)
-            }.pickerStyle(.segmented).disabled(m.busy)
+            }.pickerStyle(.segmented).labelsHidden().controlSize(.large).disabled(m.busy)
             HStack(alignment:.top){
                 VStack(alignment:.leading){
-                    Text(m.mode == .copy ? "Źródła (tylko odczyt)" : "Folder do uporządkowania").font(.headline)
+                    Label(m.mode == .copy ? "Źródła (tylko odczyt)" : "Folder do uporządkowania",systemImage:"folder").font(.headline)
                     ScrollView {ForEach(m.roots,id:\.self){r in
-                        HStack{Text(r).lineLimit(1).truncationMode(.middle);Spacer();Button("Usuń z listy"){m.roots.removeAll{$0==r};m.invalidateReport()}.buttonStyle(.borderless)}
+                        HStack{Image(systemName:"folder.fill").foregroundStyle(.blue);Text(r).lineLimit(1).truncationMode(.middle);Spacer();Button("Usuń z listy"){m.roots.removeAll{$0==r};m.invalidateReport()}.buttonStyle(.borderless)}
                     }}
                     Button(m.mode == .copy ? "Dodaj foldery…" : "Wybierz folder…"){m.folders(destinationOnly:false)}
-                }.frame(maxWidth:.infinity)
-                Divider()
+                }.frame(maxWidth:.infinity,alignment:.leading).panelStyle()
+                
                 if m.mode == .copy{
                     VStack(alignment:.leading){
-                        Text("MASTER").font(.headline);Text(m.destination.isEmpty ? "Nie wybrano" : m.destination).lineLimit(2)
+                        Label("MASTER",systemImage:"externaldrive").font(.headline);Text(m.destination.isEmpty ? "Nie wybrano" : m.destination).lineLimit(2)
                         Button("Wybierz folder…"){m.folders(destinationOnly:true)}
-                    }.frame(maxWidth:.infinity,alignment:.leading)
+                    }.frame(maxWidth:.infinity,alignment:.leading).panelStyle()
                 }else{
                     VStack(alignment:.leading,spacing:6){
                         Text("Sposób usuwania").font(.headline)
@@ -343,21 +392,23 @@ func verifyCopyGate() throws {
                             Button("Otwórz kwarantannę"){m.openQuarantine()}
                             Button("Otwórz Kosz"){m.openTrash()}
                         }.disabled(m.roots.count != 1)
-                    }.frame(maxWidth:.infinity,alignment:.leading)
+                    }.frame(maxWidth:.infinity,alignment:.leading).panelStyle()
                 }
-            }.frame(height:135).disabled(m.busy)
+            }.frame(height:160).disabled(m.busy)
+            if let p=m.scanProgress {scanBanner(p)}
+            if m.needsRescan{Label("Wynik zapisany w sesji. Zawartość źródeł mogła się zmienić — przeskanuj ponownie przed operacją.",systemImage:"exclamationmark.triangle.fill").font(.caption).foregroundStyle(.orange)}
             HStack {
-                Button("Skanuj"){m.scan()}.disabled(m.busy || m.roots.isEmpty)
-                TextField("Filtruj nagrania",text:$m.filter)
+                Button{m.scan()}label:{Label("Skanuj",systemImage:"magnifyingglass")}.buttonStyle(.borderedProminent).disabled(m.busy || m.roots.isEmpty)
+                HStack{Image(systemName:"magnifyingglass").foregroundStyle(.secondary);TextField("Filtruj nagrania",text:$m.filter).textFieldStyle(.plain)}.padding(7).background(.quaternary,in:RoundedRectangle(cornerRadius:7))
                 Toggle("Do weryfikacji",isOn:$m.reviewsOnly)
-                Toggle("Artworki",isOn:$showArtworks)
+                Toggle("Artworki",isOn:$m.showArtworks)
                 Spacer()
                 if m.mode == .copy {
                     Text("Wybrano: \(m.selection.count) • pominięte grupy: \(m.omittedGroups)")
-                    Button("Kopiuj do MASTER…"){confirm=true}.disabled(m.busy || m.destination.isEmpty || m.selection.isEmpty)
+                    Button("Kopiuj do MASTER…"){confirm=true}.disabled(m.busy || m.needsRescan || m.destination.isEmpty || m.selection.isEmpty)
                 }else{
                     Button(m.removalMethod.action+" (\(m.removeCount))"){permanentText="";confirmClean=true}
-                        .tint(.red).disabled(m.busy || m.removeCount==0 || !(m.report?.errors.isEmpty ?? false))
+                        .tint(.red).disabled(m.busy || m.needsRescan || m.removeCount==0 || !(m.report?.errors.isEmpty ?? false))
                 }
             }
             if m.mode == .clean,let r=m.report {
@@ -401,7 +452,7 @@ func verifyCopyGate() throws {
                                                     Text(g.tracks.first?.displayTitle ?? "").lineLimit(2)
                                                     Text(m.groupSubtitle(g)).font(.caption).foregroundStyle(.secondary)
                                                 }
-                                            }.tag(g.id)
+                                            }.padding(.vertical,4).tag(g.id)
                                         }
                                     }
                                 } header: {
@@ -419,12 +470,13 @@ func verifyCopyGate() throws {
                                 }
                             }
                         }
-                    }
-                }.frame(minWidth:300)
+                    }.listStyle(.inset(alternatesRowBackgrounds:true))
+                }.frame(minWidth:300).panelStyle()
                 ScrollView {
                     if let g=m.report?.groups.first(where:{$0.id==m.selectedGroup}) {
                         VStack(alignment:.leading,spacing:12){
-                            Text(g.reason).font(.callout)
+                            Label(g.tracks.first?.displayTitle ?? "Nagranie",systemImage:"music.note").font(.headline)
+                            Text(g.reason).font(.callout).foregroundStyle(.secondary)
                             if m.mode == .clean {
                                 if m.cleanEligible(g) {
                                     Toggle("Zatwierdzam zachowanie wybranych kopii i przeniesienie pozostałych",isOn:Binding(get:{m.cleanupEnabled.contains(g.id)},set:{m.approveCleanup(g,$0)}))
@@ -438,7 +490,7 @@ func verifyCopyGate() throws {
                                 Button("Porównaj widma i metadane"){openComparison(g,initial:nil)}.disabled(m.busy)
                             }
                             ForEach(g.tracks){t in
-                                VStack(alignment:.leading,spacing:4){
+                                VStack(alignment:.leading,spacing:8){
                                     Toggle(isOn:Binding(get:{m.selection.contains(t.path)},set:{m.select(t,in:g,value:$0)})){
                                         VStack(alignment:.leading){
                                             Text(t.artist+" – "+t.title).font(.headline)
@@ -449,7 +501,7 @@ func verifyCopyGate() throws {
                                         }
                                     }.disabled(t.integrity != "verified" || m.busy || (m.mode == .clean && !m.cleanEligible(g)))
                                     if g.recommended == t.path {
-                                        Text("Rekomendowana kopia • \(g.kind == "exact" ? "identyczne PCM, ranking metadanych i okładki" : g.kind == "quality" ? "porównanie próbek i głębi bitowej" : g.kind == "full" ? "potwierdzony fragment PCM" : "brak dopasowania w R10")").font(.caption).foregroundStyle(.green)
+                                        Text("Rekomendowana kopia • \(g.kind == "exact" ? "identyczne PCM, ranking metadanych i okładki" : g.kind == "quality" ? "porównanie próbek i głębi bitowej" : g.kind == "full" ? "potwierdzony fragment PCM" : "brak dopasowania w R11")").font(.caption).foregroundStyle(.green)
                                     }
                                     Text("Punktacja metadanych: \(t.metadataScore)/11").font(.caption).foregroundStyle(.secondary)
                                     HStack(alignment:.top,spacing:10){
@@ -461,7 +513,7 @@ func verifyCopyGate() throws {
                                     }
                                     Button("Widmo"){openComparison(g,initial:t.path)}.disabled(m.busy || t.integrity != "verified")
                                     Text("\(t.duration) • \(t.bits) bit / \(t.rate) Hz • \(t.channels) ch • \(Int(t.bitrate)) kb/s • PCM \(t.pcmRate) kb/s")
-                                    Text("\(ByteCountFormatter.string(fromByteCount:t.size,countStyle:.file)) • okładka: \(t.cover ? "\(t.coverWidth)×\(t.coverHeight) (deklarowane)" : "brak") • lyrics: \(t.lyrics ? "tak" : "nie") • \(t.integrity)")
+                                    Text("\(ByteCountFormatter.string(fromByteCount:t.size,countStyle:.file)) • okładka: \(t.cover ? "\(t.coverWidth)×\(t.coverHeight)" : "brak") • lyrics: \(t.lyrics ? "tak" : "nie") • \(t.integrity)")
                                     Text(t.md5.allSatisfy{$0 == "0"} ? "MD5: brak w pliku (dekodowanie + SHA-256 PCM)" : "MD5: zapisane w STREAMINFO").font(.caption).foregroundStyle(.secondary)
                                     DisclosureGroup("Tagi") {
                                         VStack(alignment:.leading,spacing:4) {
@@ -472,13 +524,12 @@ func verifyCopyGate() throws {
                                             }
                                         }.frame(maxWidth:.infinity,alignment:.leading)
                                     }
-                                    Divider()
-                                }
+                                }.panelStyle(selected:m.selection.contains(t.path))
                             }
                         }.padding()
-                    }else{Text("Wybierz grupę nagrań").foregroundStyle(.secondary).padding()}
-                }.frame(minWidth:480)
-            }
+                    }else{VStack(spacing:8){Image(systemName:"music.note.list").font(.system(size:36)).foregroundStyle(.secondary);Text(m.scanning ? "Analiza w toku…" : "Wybierz grupę nagrań").font(.headline);Text("Szczegóły pojawią się w tym panelu.").font(.caption).foregroundStyle(.secondary)}.frame(maxWidth:.infinity,minHeight:180)}
+                }.frame(minWidth:440).panelStyle()
+            }.disabled(m.scanning)
             if let p=m.cleanupProgress {
                 VStack(alignment:.leading,spacing:4){
                     Text(p.phase=="compare" ? "Weryfikacja planu usuwania" : "Przenoszenie do kwarantanny").font(.headline)
@@ -502,32 +553,16 @@ func verifyCopyGate() throws {
                     if !m.copyCurrent.isEmpty { Text(m.copyCurrent).font(.caption).lineLimit(1) }
                     Text("Poprawne: \(m.copyVerified) • błędy: \(m.copyErrors) • pauza i anulowanie po bieżącym pliku").font(.caption).foregroundStyle(.secondary)
                 }.padding(8)
-            } else if let p=m.scanProgress {
-                VStack(alignment:.leading,spacing:5){
-                    HStack{
-                        Text(p.title).font(.headline)
-                        Spacer()
-                        Text(p.countLabel).monospacedDigit()
-                    }
-                    if p.determinate {
-                        ProgressView(value:p.total>0 ? Double(p.done):1,total:Double(max(1,p.total))).progressViewStyle(.linear)
-                    } else {
-                        ProgressView().progressViewStyle(.linear)
-                    }
-                    if !p.current.isEmpty{
-                        Text(URL(fileURLWithPath:p.current).lastPathComponent).font(.caption).lineLimit(1).truncationMode(.middle)
-                    }
-                }.padding(8)
-            } else if m.busy {ProgressView().progressViewStyle(.linear)}
+            } else if m.busy && !m.scanning {ProgressView().progressViewStyle(.linear)}
             ScrollView {
                 Text(m.status).font(.caption).textSelection(.enabled)
                 if let r=m.report,!r.errors.isEmpty{DisclosureGroup("Błędy skanowania"){ForEach(Array(r.errors.enumerated()),id:\.offset){_,e in Text(e).font(.caption)}}}
             }.frame(maxHeight:90)
-            Text("R10: PCM, tagi, ISRC, porównanie głębi bitowej i dokładnych fragmentów brzegowych. Pozostałe przypadki: decyzja ręczna.").font(.caption).foregroundStyle(.secondary)
-        }.padding(16).frame(minWidth:900,minHeight:580).confirmationDialog("Kopiowanie do MASTER",isPresented:$confirm){
+            Text("R11: PCM, tagi, ISRC, porównanie głębi bitowej i dokładnych fragmentów brzegowych. Pozostałe przypadki: decyzja ręczna.").font(.caption).foregroundStyle(.secondary)
+        }.padding(16).background(Color(nsColor:.windowBackgroundColor)).frame(minWidth:980,minHeight:650).confirmationDialog("Kopiowanie do MASTER",isPresented:$confirm){
             if m.omittedGroups > 0 || (m.report?.errors.count ?? 0)>0 {
                 Button("Kopiuj mimo pominiętych grup lub błędów"){m.copy()}
-                Button("Przejdź do weryfikacji"){m.reviewsOnly=true;showReview=true;m.selectedGroup=m.groups.first(where:{g in !g.tracks.contains{m.selection.contains($0.path)}})?.id}
+                Button("Przejdź do weryfikacji"){m.reviewsOnly=true;m.expandedSections.insert(.review);m.selectedGroup=m.groups.first(where:{g in !g.tracks.contains{m.selection.contains($0.path)}})?.id}
             } else {Button("Kopiuj"){m.copy()}}
             Button("Anuluj",role:.cancel){}
         } message:{
@@ -590,6 +625,8 @@ func verifyCopyGate() throws {
                 let failures=try engine("copy",Job(roots:[args[2]],destination:args[3],tracks:[chosen]),as:[String].self)
                 guard failures.isEmpty else {throw EngineError(message:failures.joined(separator:"; "))}
                 try verifyCleanupSelection(r)
+                try verifySessionMemory(r,root:args[2],destination:args[3])
+                try verifyScanCancellation(root:args[2])
                 let other=r.groups[0].tracks.filter{$0.path != chosen.path}
                 let cleanupJob=Job(roots:[args[2]],destination:"",tracks:[],cleanup:[CleanupPlan(keep:[chosen],remove:other,manual:false)])
                 let staged=try engine("clean-stage",cleanupJob,as:CleanupResult.self)
