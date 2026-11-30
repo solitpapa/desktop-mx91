@@ -130,6 +130,7 @@ func engine<T: Decodable & Sendable>(_ action: String, _ job: Job, as type: T.Ty
                                     Text(t.path).font(.caption).textSelection(.enabled)
                                     Text("\(t.duration) • \(t.bits) bit / \(t.rate) Hz • \(t.channels) ch • \(Int(t.bitrate)) kb/s • PCM \(t.pcmRate) kb/s")
                                     Text("\(ByteCountFormatter.string(fromByteCount:t.size,countStyle:.file)) • okładka: \(t.cover ? "\(t.coverWidth)×\(t.coverHeight) (deklarowane)" : "brak") • lyrics: \(t.lyrics ? "tak" : "nie") • \(t.integrity)")
+                                    Text(t.md5.allSatisfy{$0 == "0"} ? "MD5: brak w pliku (dekodowanie + SHA-256 PCM)" : "MD5: zapisane w STREAMINFO").font(.caption).foregroundStyle(.secondary)
                                     DisclosureGroup("Tagi"){ForEach(t.tags.keys.sorted(),id:\.self){k in Text(k+": "+(t.tags[k] ?? []).joined(separator:"; ")).font(.caption).textSelection(.enabled)}}
                                     Divider()
                                 }
