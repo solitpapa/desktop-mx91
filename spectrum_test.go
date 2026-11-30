@@ -14,7 +14,9 @@ func TestSpectrogramReadOnly(t *testing.T){
  im,e:=png.Decode(bytes.NewReader(result.Plots[0].PNG));if e!=nil||im.Bounds().Dx()!=plotW||im.Bounds().Dy()!=plotH{t.Fatal(e)}
  if !bytes.Equal(result.Plots[0].PNG,result.Plots[1].PNG){t.Fatal("identical audio plots differ")}
  // Fixture tone is ~89 Hz; its row must be brighter than the distant high band.
- y:=plotH-1-int(89.126/4000*float64(plotH-1))
+ toneHz:=float64(8000)
+ toneHz=0.07*toneHz/(2*math.Pi)
+ y:=plotH-1-int(toneHz/4000*float64(plotH-1))
  r1,g1,b1,_:=im.At(plotW/2,y).RGBA();r2,g2,b2,_:=im.At(plotW/2,20).RGBA()
  if r1+g1+b1<=r2+g2+b2{t.Fatal("tone missing")}
  after,_:=os.ReadFile(p);if sha256.Sum256(before)!=sha256.Sum256(after){t.Fatal("source changed")}
