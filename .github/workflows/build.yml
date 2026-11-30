@@ -1,0 +1,30 @@
+name: ARM64 build and verification
+on:
+  workflow_dispatch:
+  push:
+    branches: [main]
+    paths: ['macos/**', '.github/workflows/build.yml']
+permissions:
+  contents: read
+concurrency:
+  group: desktop-mx91-main
+  cancel-in-progress: true
+jobs:
+  verify:
+    runs-on: macos-15
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          persist-credentials: false
+      - name: Native compiler and tests
+        run: |
+          set -euo pipefail
+          test "$(uname -m)" = arm64
+          bash macos/build.sh
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9
+        with:
+          name: FLAC-Library-Manager-test-arm64
+          path: dist/
+          if-no-files-found: error
+          retention-days: 7
