@@ -147,4 +147,18 @@ func engine<T: Decodable & Sendable>(_ action: String, _ job: Job, as type: T.Ty
         }.padding(16).frame(minWidth:900,minHeight:580).confirmationDialog("Kopiować wybrane pliki? Źródła pozostaną nienaruszone.",isPresented:$confirm){Button("Kopiuj"){m.copy()};Button("Anuluj",role:.cancel){}}
     }
 }
-@main @MainActor struct LibraryApp: App {var body: some Scene {WindowGroup{LibraryView()}}}
+@main @MainActor struct LibraryApp: App {
+    init() {
+        let args=ProcessInfo.processInfo.arguments
+        if args.count==4 && args[1]=="--smoke-test" {
+            do {
+                let r=try engine("scan",Job(roots:[args[2]],destination:args[3],tracks:[]),as:Report.self)
+                guard r.count==2,r.errors.isEmpty,r.groups.count==1,r.groups[0].kind=="exact",let chosen=r.groups[0].tracks.first(where:{$0.path==r.groups[0].recommended}) else {throw EngineError(message:"Smoke scan failed")}
+                let failures=try engine("copy",Job(roots:[args[2]],destination:args[3],tracks:[chosen]),as:[String].self)
+                guard failures.isEmpty else {throw EngineError(message:failures.joined(separator:"; "))}
+                print("Native application engine smoke PASS");exit(0)
+            } catch {print(error.localizedDescription);exit(1)}
+        }
+    }
+    var body: some Scene {WindowGroup{LibraryView()}}
+}
