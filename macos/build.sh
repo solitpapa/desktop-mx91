@@ -22,7 +22,7 @@ printf '%s  %s\n' f2c1c76592a82ffff8413ba3c4a1299b6c7ab06c734dee03fd88630485c2b9
 tar -xJf "$work/flac-1.5.0.tar.xz" -C "$work"
 cmake -S "$work/flac-1.5.0" -B "$work/flac-build" \
  -DCMAKE_BUILD_TYPE=Release -DCMAKE_OSX_ARCHITECTURES=arm64 -DCMAKE_OSX_DEPLOYMENT_TARGET=14.0 \
- -DBUILD_SHARED_LIBS=OFF -DWITH_OGG=OFF -DBUILD_CXXLIBS=OFF -DBUILD_TESTING=OFF \
+ -DCMAKE_DISABLE_FIND_PACKAGE_Intl=TRUE -DBUILD_SHARED_LIBS=OFF -DWITH_OGG=OFF -DBUILD_CXXLIBS=OFF -DBUILD_TESTING=OFF \
  -DBUILD_EXAMPLES=OFF -DBUILD_DOCS=OFF -DBUILD_PROGRAMS=ON
 cmake --build "$work/flac-build" --parallel 3
 # CMake's command-line target may be named flacapp, while its binary is flac.
