@@ -19,6 +19,7 @@ type CleanupEntry struct{
  Source string
  Stored string
  SHA string
+ KeepPaths []string
 }
 type CleanupManifest struct{
  Version int
@@ -35,7 +36,12 @@ type CleanupResult struct{
 func cleanResult()CleanupResult{return CleanupResult{Errors:[]string{}}}
 func cleanRoot(j Job)(string,error){
  if len(j.Roots)!=1{return "",errors.New("Wybierz dokładnie jeden folder")}
- return realDir(j.Roots[0])
+ root,e:=realDir(j.Roots[0]);if e!=nil{return "",e}
+ for p:=root;;p=filepath.Dir(p){
+  if filepath.Base(p)==quarantineName{return "",errors.New("Nie można usuwać plików wewnątrz kwarantanny")}
+  if filepath.Dir(p)==p{break}
+ }
+ return root,nil
 }
 func directTrack(root string,t Track)(Track,error){
  if filepath.Dir(t.Path)!=root||!strings.EqualFold(filepath.Ext(t.Path),".flac"){return Track{},errors.New("Plik poza wybranym folderem")}
@@ -78,6 +84,19 @@ func writeManifest(dir string,m CleanupManifest)error{
  f,e:=os.OpenFile(filepath.Join(dir,"manifest.json"),os.O_WRONLY|os.O_CREATE|os.O_EXCL,0600);if e!=nil{return e}
  e=json.NewEncoder(f).Encode(m);if e==nil{e=f.Sync()};ce:=f.Close();if e==nil{e=ce};return e
 }
+// Separate durable audit survives trashing of the batch itself.
+func writeAudit(dir string,m CleanupManifest)error{
+ p:=filepath.Join(filepath.Dir(dir),filepath.Base(dir)+"-report.json")
+ f,e:=os.OpenFile(p,os.O_WRONLY|os.O_CREATE|os.O_EXCL,0600);if e!=nil{return e}
+ e=json.NewEncoder(f).Encode(m);if e==nil{e=f.Sync()};ce:=f.Close();if e==nil{e=ce};return e
+}
+func logCleanup(dir,event,path string)error{
+ p:=filepath.Join(filepath.Dir(dir),filepath.Base(dir)+"-events.jsonl")
+ // The file is created by the batch and subsequent writes are append-only.
+ if st,e:=os.Lstat(p);e==nil&&!st.Mode().IsRegular(){return errors.New("Niepoprawny dziennik")}
+ f,e:=os.OpenFile(p,os.O_WRONLY|os.O_CREATE|os.O_APPEND,0600);if e!=nil{return e}
+ e=json.NewEncoder(f).Encode(map[string]string{"event":event,"path":path});if e==nil{e=f.Sync()};ce:=f.Close();if e==nil{e=ce};return e
+}
 func checkKeeper(root string,t Track,decoder string)error{
  v,e:=directTrack(root,t);if e!=nil{return e}
  if decoder!=""&&decodeHash(v,decoder)!=t.PCMSHA{return errors.New("Zachowywana kopia nie przeszła weryfikacji")}
@@ -93,8 +112,8 @@ func stageCleanup(j Job,decoder string,notify func(ScanProgress))CleanupResult{
   for _,t:=range append(append([]Track{},p.Keep...),p.Remove...){
    if all[t.Path]{return fail(errors.New("Plik występuje w kilku planach"))};all[t.Path]=true
   }
-  for _,t:=range p.Remove{m.Entries=append(m.Entries,CleanupEntry{t.Path,fmt.Sprintf("%08d.flac",len(m.Entries)+1),t.FileSHA})}
-  m.Keep=append(m.Keep,p.Keep...)
+  keepPaths:=[]string{};for _,k:=range p.Keep{keepPaths=append(keepPaths,k.Path);k.Tags=nil;m.Keep=append(m.Keep,k)}
+  for _,t:=range p.Remove{m.Entries=append(m.Entries,CleanupEntry{t.Path,fmt.Sprintf("%08d.flac",len(m.Entries)+1),t.FileSHA,keepPaths})}
  }
  r.Total=len(m.Entries)
  for i,p:=range j.Cleanup{
@@ -106,6 +125,7 @@ func stageCleanup(j Job,decoder string,notify func(ScanProgress))CleanupResult{
  dir,e:=os.MkdirTemp(parent,"batch-");if e!=nil{return fail(e)}
  r.Batch=dir
  if e=writeManifest(dir,m);e!=nil{return fail(e)}
+ if e=writeAudit(dir,m);e!=nil{return fail(e)}
  idx:=0
  for _,p:=range j.Cleanup{
   for _,t:=range p.Remove{
@@ -119,6 +139,7 @@ func stageCleanup(j Job,decoder string,notify func(ScanProgress))CleanupResult{
    if e=os.Rename(t.Path,dst);e!=nil{return fail(e)}
    r.Done++
    v,e:=inspect(dst,dir);if e!=nil||v.FileSHA!=entry.SHA{return fail(errors.New("Przeniesiono plik, ale nie potwierdzono sumy; pozostaje w kwarantannie"))}
+   if e=logCleanup(dir,"staged",entry.Source);e!=nil{return fail(e)}
   }
  }
  notify(ScanProgress{Phase:"verify",Done:r.Done,Total:r.Total})
@@ -138,7 +159,12 @@ func loadManifest(root,batch string)(CleanupManifest,error){
   if filepath.Dir(v.Source)!=root||!strings.EqualFold(filepath.Ext(v.Source),".flac")||v.Stored!=fmt.Sprintf("%08d.flac",i+1)||len(v.SHA)!=64||seen[v.Source]{return m,errors.New("Niepoprawny wpis raportu")}
   seen[v.Source]=true
  }
- for _,k:=range m.Keep{if filepath.Dir(k.Path)!=root||seen[k.Path]{return m,errors.New("Zachowywany plik jest na liście usuwania")};seen[k.Path]=true}
+ keeperSet:=map[string]bool{}
+ for _,k:=range m.Keep{if filepath.Dir(k.Path)!=root||seen[k.Path]{return m,errors.New("Zachowywany plik jest na liście usuwania")};seen[k.Path]=true;keeperSet[k.Path]=true}
+ for _,v:=range m.Entries{
+  if len(v.KeepPaths)==0{return m,errors.New("Brak zachowywanej kopii w raporcie")}
+  for _,p:=range v.KeepPaths{if !keeperSet[p]{return m,errors.New("Niepoprawna kopia w raporcie")}}
+ }
  return m,nil
 }
 func checkCleanup(j Job,decoder string,permanent bool)CleanupResult{
@@ -148,17 +174,28 @@ func checkCleanup(j Job,decoder string,permanent bool)CleanupResult{
  m,e:=loadManifest(root,j.Batch);if e!=nil{return fail(e)}
  r.Total=len(m.Entries)
  if decoder==""{return fail(errors.New("Brak dekodera"))}
- for _,k:=range m.Keep{if e=checkKeeper(root,k,decoder);e!=nil{return fail(e)}}
+ keepers:=map[string]Track{}
+ for _,k:=range m.Keep{if e=checkKeeper(root,k,decoder);e!=nil{return fail(e)};keepers[k.Path]=k}
+ allowed:=map[string]bool{"manifest.json":true}
+ for _,v:=range m.Entries{allowed[v.Stored]=true}
+ children,e:=os.ReadDir(j.Batch);if e!=nil{return fail(e)}
+ for _,d:=range children{
+  if allowed[d.Name()]&&d.Type().IsRegular(){continue}
+  if appleDoubleSidecar(filepath.Join(j.Batch,d.Name())){continue}
+  return fail(errors.New("Nieoczekiwany plik w kwarantannie; finalizacja zablokowana"))
+ }
  // Validate the entire batch before finalizing any deletion.
  for _,v:=range m.Entries{
   p:=filepath.Join(j.Batch,v.Stored);t,e:=inspect(p,j.Batch)
   if e!=nil||t.FileSHA!=v.SHA{return fail(errors.New("Kwarantanna niekompletna lub zmieniona"))}
  }
- if !permanent{r.Done=r.Total;return r}
+ if !permanent{if e=logCleanup(j.Batch,"trash-ready",j.Batch);e!=nil{return fail(e)};r.Done=r.Total;return r}
  for _,v:=range m.Entries{
+  for _,p:=range v.KeepPaths{if e=checkKeeper(root,keepers[p],"");e!=nil{return fail(e)}}
   p:=filepath.Join(j.Batch,v.Stored)
   t,e:=inspect(p,j.Batch);if e!=nil||t.FileSHA!=v.SHA{return fail(errors.New("Plik kwarantanny zmieniony"))}
   if e=os.Remove(p);e!=nil{return fail(e)};r.Done++
+  if e=logCleanup(j.Batch,"permanent",v.Source);e!=nil{return fail(e)}
  }
  // Keep the journal as an audit trail. Never recursively delete a folder.
  return r
@@ -205,6 +242,7 @@ func undoCleanup(j Job)CleanupResult{
   if _,e=os.Lstat(src);os.IsNotExist(e){continue}
   t,e:=inspect(src,batch);if e!=nil||t.FileSHA!=v.SHA{r.Errors=append(r.Errors,v.Source+": zmieniona kopia");continue}
   if e=restoreExclusive(src,v.Source,v.SHA);e!=nil{r.Errors=append(r.Errors,v.Source+": "+e.Error());continue};r.Done++
+  if e=logCleanup(batch,"restored",v.Source);e!=nil{r.Errors=append(r.Errors,e.Error())}
  }
  return r
 }

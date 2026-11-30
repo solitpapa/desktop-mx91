@@ -155,7 +155,6 @@ func verifyCopyGate() throws {
     @Published var cleanupEnabled=Set<String>()
     @Published var cleanupProgress:ScanProgress?
     @Published var cleanupBatch=""
-    @Published var cleanupSummary=""
     var cleanupID:UUID?
     var savedChoices:[String:Set<String>]=[:]
     @Published var roots:[String]=[]
@@ -441,7 +440,7 @@ func verifyCopyGate() throws {
                                         }
                                     }.disabled(t.integrity != "verified" || m.busy || (m.mode == .clean && !m.cleanEligible(g)))
                                     if g.recommended == t.path {
-                                        Text("Rekomendowana kopia • \(g.kind == "exact" ? "identyczne PCM, ranking metadanych i okładki" : g.kind == "quality" ? "porównanie próbek i głębi bitowej" : g.kind == "full" ? "potwierdzony fragment PCM" : "brak dopasowania w R8")").font(.caption).foregroundStyle(.green)
+                                        Text("Rekomendowana kopia • \(g.kind == "exact" ? "identyczne PCM, ranking metadanych i okładki" : g.kind == "quality" ? "porównanie próbek i głębi bitowej" : g.kind == "full" ? "potwierdzony fragment PCM" : "brak dopasowania w R9")").font(.caption).foregroundStyle(.green)
                                     }
                                     Text("Punktacja metadanych: \(t.metadataScore)/11").font(.caption).foregroundStyle(.secondary)
                                     HStack(alignment:.top,spacing:10){
@@ -577,6 +576,17 @@ func verifyCopyGate() throws {
                 print("Native spectrogram smoke PASS")
                 let failures=try engine("copy",Job(roots:[args[2]],destination:args[3],tracks:[chosen]),as:[String].self)
                 guard failures.isEmpty else {throw EngineError(message:failures.joined(separator:"; "))}
+                try verifyCleanupSelection(r)
+                let other=r.groups[0].tracks.filter{$0.path != chosen.path}
+                let cleanupJob=Job(roots:[args[2]],destination:"",tracks:[],cleanup:[CleanupPlan(keep:[chosen],remove:other,manual:false)])
+                let staged=try engine("clean-stage",cleanupJob,as:CleanupResult.self)
+                guard staged.errors.isEmpty,staged.done==1,!FileManager.default.fileExists(atPath:other[0].path),FileManager.default.fileExists(atPath:chosen.path) else{throw EngineError(message:"Cleanup smoke failed: "+staged.errors.joined(separator:"; "))}
+                let undoJob=Job(roots:[args[2]],destination:"",tracks:[],batch:staged.batch)
+                let restored=try engine("clean-undo",undoJob,as:CleanupResult.self)
+                guard restored.errors.isEmpty,restored.done==1,FileManager.default.fileExists(atPath:other[0].path) else{throw EngineError(message:"Cleanup undo smoke failed")}
+                let rescanned=try engine("scan-clean",Job(roots:[args[2]],destination:"",tracks:[]),as:Report.self)
+                guard rescanned.count==2,Set(rescanned.groups.flatMap{$0.tracks}.map(\.fileSHA))==Set(r.groups.flatMap{$0.tracks}.map(\.fileSHA)) else{throw EngineError(message:"Cleanup restore hash regression")}
+                print("Native cleanup quarantine and restore smoke PASS")
                 print("Native application engine smoke PASS");exit(0)
             } catch {print(error.localizedDescription);exit(1)}
         }

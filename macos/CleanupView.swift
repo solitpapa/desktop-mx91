@@ -144,7 +144,7 @@ struct SelectionMark:View{
         guard !busy,mode == .clean,roots.count==1,report?.errors.isEmpty==true,!plans.isEmpty else{return}
         let j=Job(roots:roots,destination:"",tracks:[],cleanup:plans)
         let method=removalMethod,id=UUID()
-        cleanupID=id;busy=true;copyTotal=0;scanProgress=nil;cleanupSummary="";cleanupProgress=ScanProgress(phase:"compare",done:0,total:j.cleanup?.count ?? 0,current:"")
+        cleanupID=id;busy=true;copyTotal=0;scanProgress=nil;cleanupProgress=ScanProgress(phase:"compare",done:0,total:j.cleanup?.count ?? 0,current:"")
         status="Weryfikacja i przenoszenie do kwarantanny…"
         Task{
             do{
@@ -161,17 +161,18 @@ struct SelectionMark:View{
                     if r.errors.isEmpty && r.done==r.total{
                         if method == .trash{
                             do{
-                                _=try await Task.detached(priority:.utility){
+                                let trashPath=try await Task.detached(priority:.utility){
                                     var result:NSURL?
                                     try FileManager.default.trashItem(at:URL(fileURLWithPath:staged.batch),resultingItemURL:&result)
                                     return result?.path ?? ""
                                 }.value
-                                message="Przeniesiono \(r.done) kopii do Kosza macOS."
+                                message="Przeniesiono \(r.done) kopii do Kosza macOS. "+trashPath
                             }catch{message+="\nKosz niedostępny — kopie pozostały w kwarantannie: "+error.localizedDescription}
                         }else{message="Usunięto trwale \(r.done) kopii. Raport zachowano w kwarantannie."}
                     }else{message+="\nFinalizacja: \(r.done)/\(r.total). "+r.errors.joined(separator:"\n")}
                 }
-                status=message+"\nRaport operacji: "+staged.batch
+                let audit=URL(fileURLWithPath:staged.batch).deletingLastPathComponent().appendingPathComponent(URL(fileURLWithPath:staged.batch).lastPathComponent+"-report.json").path
+                status=message+"\nRaport operacji: "+(staged.batch.isEmpty ? "nie utworzono":audit)
             }catch{status="Operacja przerwana: "+error.localizedDescription+"\nSprawdź kwarantannę przed ponowieniem."}
             cleanupID=nil;cleanupProgress=nil;busy=false;invalidateReport()
         }
@@ -188,4 +189,28 @@ struct SelectionMark:View{
             busy=false;invalidateReport()
         }
     }
+}
+
+@MainActor func verifyCleanupSelection(_ report:Report)throws{
+    let model=Model()
+    model.report=report
+    model.initializeSelections(report)
+    guard let g=report.groups.first else{throw EngineError(message:"Empty smoke report")}
+    func require(_ value:Bool)throws{if !value{throw EngineError(message:"Section selection regression")}}
+    try require(model.selection.count==1)
+    model.filter="no visible matches"
+    try require(model.groups.isEmpty)
+    model.toggleSection(.duplicates);try require(model.selection.isEmpty)
+    model.toggleSection(.duplicates);try require(model.selection.count==1)
+    model.bulkSelect(false);try require(model.selection.isEmpty)
+    model.bulkSelect(true);try require(model.selection.count==1)
+    model.mode = .clean
+    model.initializeSelections(report)
+    try require(model.removeCount==1)
+    model.toggleSection(.duplicates);try require(model.removeCount==0)
+    model.toggleSection(.duplicates);try require(model.removeCount==1)
+    if let keeper=g.tracks.first(where:{model.selection.contains($0.path)}){
+        model.select(keeper,in:g,value:false);try require(model.removeCount==0)
+    }
+    print("Native section selection smoke PASS")
 }

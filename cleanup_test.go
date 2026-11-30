@@ -45,3 +45,14 @@ func TestCleanupShallow(t *testing.T){
  if r:=scanMode([]string{root},decoder(t),nil,true);r.Count!=1{t.Fatal(r)}
  if r:=scan([]string{root},decoder(t));r.Count!=2{t.Fatal(r)}
 }
+
+func TestCleanupUnexpectedFileBlocksFinalization(t *testing.T){
+ root:=t.TempDir();fixture(t,root,"a",2,0,"Song");fixture(t,root,"b",2,8,"Song")
+ g:=scan([]string{root},decoder(t)).Groups[0]
+ j:=Job{Roots:[]string{root},Cleanup:[]CleanupPlan{{Keep:[]Track{g.Tracks[0]},Remove:[]Track{g.Tracks[1]}}}}
+ x:=stageCleanup(j,decoder(t),nil);if len(x.Errors)!=0{t.Fatal(x)};j.Batch=x.Batch
+ p:=filepath.Join(x.Batch,"unrelated.txt");if e:=os.WriteFile(p,[]byte("preserve"),0600);e!=nil{t.Fatal(e)}
+ if r:=checkCleanup(j,decoder(t),true);len(r.Errors)==0||r.Done!=0{t.Fatal(r)}
+ if b,e:=os.ReadFile(p);e!=nil||string(b)!="preserve"{t.Fatal(e)}
+ if r:=undoCleanup(j);len(r.Errors)!=0||r.Done!=1{t.Fatal(r)}
+}
