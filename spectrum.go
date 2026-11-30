@@ -1,7 +1,6 @@
 package main
 import (
  "context"
- "encoding/binary"
  "bytes"
  "errors"
  "fmt"
@@ -72,12 +71,12 @@ func spectrum(t Track,decoder string,seconds,hz float64)(Spectrum,error){
  samples:=make([][]float64,t.Channels);for ch:=range samples{samples[ch]=make([]float64,fftN)}
  window:=make([]float64,fftN);sum:=0.0;for i:=range window{window[i]=0.5-0.5*math.Cos(2*math.Pi*float64(i)/float64(fftN-1));sum+=window[i]}
  a:=make([]complex128,fftN)
- power:=make([]float64,plotW*plotH)
+ power:=make([]float64,plotW*plotH);observed:=make([]bool,plotW)
  rows:=make([]int,fftN/2+1);for k:=range rows{rows[k]=int(float64(k)*float64(t.Rate)/fftN/hz*float64(plotH-1))}
  var readFrames uint64
  // Begin with half-window zero padding; fixed overlap and maximum pooling.
  analyze:=func(center uint64){
-  x:=int(float64(center)/float64(t.Rate)/seconds*float64(plotW));if x>=plotW{x=plotW-1};if x<0{return}
+  x:=int(float64(center)/float64(t.Rate)/seconds*float64(plotW));if x>=plotW{x=plotW-1};if x<0{return};observed[x]=true
   for ch:=range samples{
    for i,v:=range samples[ch]{a[i]=complex(v*window[i],0)};fft(a)
    for k,y:=range rows{if y<0||y>=plotH{continue};v:=cmplx.Abs(a[k])/sum;if k!=0&&k!=fftN/2{v*=2};idx:=x*plotH+y;if v>power[idx]{power[idx]=v}}
@@ -105,9 +104,9 @@ func spectrum(t Track,decoder string,seconds,hz float64)(Spectrum,error){
  last:=0
  for x:=0;x<plotW;x++{
   // hop spacing can exceed a pixel on very short clips.
-  if x<maxX{has:=false;for y:=0;y<=maxY;y++{if power[x*plotH+y]>0{has=true;break}};if has{last=x}}
+  if x<maxX&&observed[x]{last=x}
   for y:=0;y<plotH;y++{c:=color.RGBA{22,22,25,255};if x<maxX&&y<=maxY{
-    v:=power[x*plotH+y];if v==0&&float64(hop)/float64(t.Rate)/seconds*plotW>1{v=power[last*plotH+y]}
+    v:=power[x*plotH+y];if !observed[x]{v=power[last*plotH+y]}
     c=palette(20*math.Log10(math.Max(v,1e-5)))
    };img.SetRGBA(x,plotH-1-y,c)}
  }
