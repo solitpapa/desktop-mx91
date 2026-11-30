@@ -6,7 +6,7 @@ func TestScanProgressStages(t *testing.T){
  var events []ScanProgress
  r:=scanWithProgress([]string{root,root},decoder(t),func(p ScanProgress){events=append(events,p)})
  if r.Count!=3||len(r.Errors)!=1||len(r.Groups)!=1{t.Fatal(r)}
- if events[0].Phase!="discover"||events[len(events)-1]!=(ScanProgress{Phase:"complete",Done:3,Total:3}){t.Fatal(events)}
+ if events[0].Phase!="discover"||events[len(events)-1]!=(ScanProgress{Phase:"complete",Done:3,Total:3,Files:3,Groups:1,Errors:1}){t.Fatal(events)}
  last:=map[string]int{};phases:=map[string]bool{}
  for _,p:=range events{
   if p.Done<last[p.Phase]||(p.Total>0&&p.Done>p.Total){t.Fatal(events)}

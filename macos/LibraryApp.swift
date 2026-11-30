@@ -266,6 +266,7 @@ func verifyCopyGate() throws {
             }
             let cancelled=copyDone<copyTotal && copyGate.phase == .cancelRequested
             copyGate.finish();busy=false
+            if copyVerified>0{markOtherModeStale()}
             status=(cancelled ? "Anulowano. " : "Zakończono. ")+"Sprawdzono \(copyDone)/\(copyTotal); poprawne (w tym już obecne): \(copyVerified); błędy: \(copyErrors). Źródła bez zmian."
             if !failures.isEmpty {status+="\n"+failures.joined(separator:"\n")}
         }
