@@ -1,0 +1,97 @@
+#!/bin/bash
+set -euo pipefail
+umask 022
+cd "$(dirname "$0")/.."
+export MACOSX_DEPLOYMENT_TARGET=14.0
+export GOTOOLCHAIN=local GOPROXY=off GOSUMDB=off CGO_ENABLED=1
+test "$(uname -m)" = arm64
+go version
+xcrun swiftc --version
+work="$(mktemp -d)"
+trap 'rm -rf "$work"' EXIT
+work="$(cd "$work" && pwd -P)"
+curl --fail --silent --show-error --location --proto '=https' --proto-redir '=https' --max-time 120 \
+ https://downloads.xiph.org/releases/flac/flac-1.5.0.tar.xz -o "$work/flac-1.5.0.tar.xz"
+printf '%s  %s\n' f2c1c76592a82ffff8413ba3c4a1299b6c7ab06c734dee03fd88630485c2b920 "$work/flac-1.5.0.tar.xz" | shasum -a 256 -c -
+tar -xJf "$work/flac-1.5.0.tar.xz" -C "$work"
+cmake -S "$work/flac-1.5.0" -B "$work/flac-build" \
+ -DCMAKE_BUILD_TYPE=Release -DCMAKE_OSX_ARCHITECTURES=arm64 -DCMAKE_OSX_DEPLOYMENT_TARGET=14.0 \
+ -DBUILD_SHARED_LIBS=OFF -DWITH_OGG=OFF -DBUILD_CXXLIBS=OFF -DBUILD_TESTING=OFF \
+ -DBUILD_EXAMPLES=OFF -DBUILD_DOCS=OFF -DBUILD_PROGRAMS=ON
+cmake --build "$work/flac-build" --parallel 3
+# CMake's command-line target may be named flacapp, while its binary is flac.
+verifier="$(find "$work/flac-build" -type f -name flac -perm -111 -print | head -n 1)"
+test -n "$verifier"
+export FLAC_VERIFIER="$verifier"
+"$FLAC_VERIFIER" --version
+mkdir -p dist
+echo '=== ROUND 1: functional and integration tests ==='
+go test -v -count=1 ./... | tee dist/round-1.txt
+echo '=== ROUND 2: static and regression tests ==='
+{ go vet ./...; go test -race -v -count=2 ./...; go test -run='^$' -fuzz=FuzzMetadata -fuzztime=15s -parallel=2; } 2>&1 | tee dist/round-2.txt
+app="$work/FLAC Library Manager.app"
+mac="$app/Contents/MacOS"
+mkdir -p "$mac" "$app/Contents/Resources"
+cp "$verifier" "$mac/flac-verifier"
+CGO_ENABLED=0 GOOS=darwin GOARCH=arm64 go build -trimpath -buildvcs=false -o "$mac/flac-engine" .
+xcrun swiftc -swift-version 5 -parse-as-library -target arm64-apple-macos14.0 -O macos/LibraryApp.swift -o "$mac/FLAC Library Manager"
+cat > "$app/Contents/Info.plist" <<'PLIST'
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<plist version="1.0"><dict>
+<key>CFBundleName</key><string>FLAC Library Manager</string>
+<key>CFBundleDisplayName</key><string>FLAC Library Manager</string>
+<key>CFBundleIdentifier</key><string>local.desktop.mx91.flaclibrary</string>
+<key>CFBundleExecutable</key><string>FLAC Library Manager</string>
+<key>CFBundlePackageType</key><string>APPL</string>
+<key>CFBundleShortVersionString</key><string>0.1.0</string>
+<key>CFBundleVersion</key><string>1</string>
+<key>LSMinimumSystemVersion</key><string>14.0</string>
+<key>NSHighResolutionCapable</key><true/>
+</dict></plist>
+PLIST
+plutil -lint "$app/Contents/Info.plist"
+for bin in "$mac/flac-verifier" "$mac/flac-engine" "$mac/FLAC Library Manager"; do
+ test "$(lipo -archs "$bin")" = arm64
+ xcrun vtool -show-build "$bin" | tee -a dist/binary-audit.txt
+ # No non-system dynamic dependencies. Swift runtime on Sonoma is built into the OS.
+ otool -L "$bin" | tee -a dist/binary-audit.txt
+ otool -L "$bin" | tail -n +2 | awk '{print $1}' | while read -r lib; do
+   case "$lib" in /usr/lib/*|/System/Library/*|@rpath/libswift*.dylib) ;; *) echo "Unexpected dependency: $lib"; exit 1;; esac
+ done
+ xcrun vtool -show-build "$bin" | awk '/minos/{print $2}' | python3 -c 'import sys; v=sys.stdin.read().split(); assert v and all(tuple(map(int,x.split("."))) <= (14,0,0) for x in v),v'
+done
+# Ad-hoc signing is not Developer ID or notarization. Never disable Gatekeeper.
+codesign --force --sign - "$mac/flac-verifier"
+codesign --force --sign - "$mac/flac-engine"
+codesign --force --sign - "$app"
+codesign --verify --deep --strict --verbose=2 "$app" 2>&1 | tee -a dist/binary-audit.txt
+mkdir -p "$work/synthetic" "$work/master"
+python3 - "$work/sample.wav" <<'PY'
+import wave,struct,math,sys
+with wave.open(sys.argv[1],"wb") as w:
+    w.setparams((1,2,44100,0,"NONE","not compressed"))
+    w.writeframes(b"".join(struct.pack("<h",int(12000*math.sin(2*math.pi*523*i/44100))) for i in range(44100*3)))
+PY
+"$verifier" --silent -0 -T 'ARTIST=Fixture' -T 'TITLE=Smoke' -o "$work/synthetic/a.flac" "$work/sample.wav"
+"$verifier" --silent -8 -T 'ARTIST=Fixture' -T 'TITLE=Smoke' -o "$work/synthetic/b.flac" "$work/sample.wav"
+"$mac/FLAC Library Manager" --smoke-test "$work/synthetic" "$work/master" | tee dist/native-smoke.txt
+python3 - "$work" <<'PY'
+import pathlib,sys,hashlib
+p=pathlib.Path(sys.argv[1])
+a=list((p/"synthetic").glob("*.flac"))
+b=list((p/"master").glob("*.flac"))
+assert len(a)==2 and len(b)==1
+h=lambda f:hashlib.sha256(f.read_bytes()).digest()
+assert h(b[0]) in {h(f) for f in a}
+print("Copied FLAC is byte-identical to source.")
+PY
+# Preserve original decoder source and license for the independently invoked GPL tool.
+mkdir -p "$work/package"
+cp -R "$app" "$work/package/"
+cp "$work/flac-1.5.0.tar.xz" "$work/package/"
+cp "$work/flac-1.5.0"/COPYING* "$work/package/"
+cp dist/*.txt "$work/package/"
+hdiutil create -volname 'FLAC Library Manager R1 TEST' -srcfolder "$work/package" -format UDZO -ov dist/FLAC-Library-Manager-R1-arm64-TEST.dmg
+hdiutil verify dist/FLAC-Library-Manager-R1-arm64-TEST.dmg
+(cd dist && shasum -a 256 FLAC-Library-Manager-R1-arm64-TEST.dmg > SHA256SUMS.txt)
