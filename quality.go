@@ -106,9 +106,13 @@ func exactEdge(short,long Track,decoder string)bool{
  if !p.finish()||hex.EncodeToString(full.Sum(nil))!=long.PCMSHA{return false}
  return hex.EncodeToString(first.Sum(nil))==short.PCMSHA||hex.EncodeToString(last.Sum(nil))==short.PCMSHA
 }
-func refineGroups(gs []Group,decoder string)[]Group{
+func refineGroups(gs []Group,decoder string)[]Group{return refineGroupsWithProgress(gs,decoder,nil)}
+func refineGroupsWithProgress(gs []Group,decoder string,notify func(ScanProgress))[]Group{
+ if notify==nil{notify=func(ScanProgress){}}
  for i:=range gs{
   g:=&gs[i]
+  current:="";if len(g.Tracks)>0{current=g.Tracks[0].Path}
+  notify(ScanProgress{Phase:"compare",Done:i,Total:len(gs),Current:current})
   if g.Kind!="review"||len(g.Tracks)<2||len(g.Tracks)>8{continue}
   valid:=[]Track{};for _,t:=range g.Tracks{if t.Integrity=="verified"&&t.PCMSHA!=""{valid=append(valid,t)}}
   // Never silently resolve a group containing unverified files.
@@ -158,5 +162,6 @@ func refineGroups(gs []Group,decoder string)[]Group{
    }
   }
  }
+ notify(ScanProgress{Phase:"compare",Done:len(gs),Total:len(gs)})
  return gs
 }

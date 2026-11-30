@@ -213,21 +213,54 @@ func directoryAncestor(base,p string) bool{
   parent:=filepath.Dir(p);if parent==p{return false};p=parent
  }
 }
-func scan(roots []string,decoder string)Report{
+type ScanProgress struct {
+ Phase string `json:"phase"`
+ Done int `json:"done"`
+ Total int `json:"total"`
+ Current string `json:"current"`
+}
+type scanItem struct{path,root string}
+func scan(roots []string,decoder string)Report{return scanWithProgress(roots,decoder,nil)}
+func scanWithProgress(roots []string,decoder string,notify func(ScanProgress))Report{
+ if notify==nil{notify=func(ScanProgress){}}
  r:=Report{Groups:[]Group{},Errors:[]string{}};ts:=[]Track{};seen:=map[string]bool{}
+ items:=[]scanItem{}
+ notify(ScanProgress{Phase:"discover"})
  for _,s:=range roots{
   root,e:=realDir(s);if e!=nil{r.Errors=append(r.Errors,s+": "+e.Error());continue}
   e=filepath.WalkDir(root,func(p string,d os.DirEntry,e error)error{
    if e!=nil{r.Errors=append(r.Errors,p+": "+e.Error());return nil}
    if d.Type()&os.ModeSymlink!=0||d.IsDir()||!strings.EqualFold(filepath.Ext(p),".flac")||seen[p]{return nil}
-   seen[p]=true;r.Count++
-   t,e:=inspect(p,root);if e!=nil{r.Errors=append(r.Errors,p+": "+e.Error());return nil}
-   t.Integrity=verify(p,decoder);if t.Integrity=="verified"{t.PCMSHA=decodeHash(t,decoder);if t.PCMSHA==""{t.Integrity="failed"}}
-   st,e:=os.Lstat(p);if e!=nil||st.Size()!=t.Size||st.ModTime().UnixNano()!=t.Modified{t.Integrity="failed";t.PCMSHA=""}
-   ts=append(ts,t);return nil
+   seen[p]=true;items=append(items,scanItem{p,root})
+   notify(ScanProgress{Phase:"discover",Done:len(items),Current:p})
+   return nil
   });if e!=nil{r.Errors=append(r.Errors,e.Error())}
  }
- r.Groups=refineGroups(group(ts),decoder);return r
+ r.Count=len(items)
+ for i,item:=range items{
+  p,root:=item.path,item.root
+  notify(ScanProgress{Phase:"verify",Done:i,Total:r.Count,Current:p})
+  t,e:=inspect(p,root);if e!=nil{r.Errors=append(r.Errors,p+": "+e.Error());continue}
+  t.Integrity=verify(p,decoder);if t.Integrity=="verified"{t.PCMSHA=decodeHash(t,decoder);if t.PCMSHA==""{t.Integrity="failed"}}
+  st,e:=os.Lstat(p);if e!=nil||st.Size()!=t.Size||st.ModTime().UnixNano()!=t.Modified{t.Integrity="failed";t.PCMSHA=""}
+  ts=append(ts,t)
+ }
+ notify(ScanProgress{Phase:"verify",Done:r.Count,Total:r.Count})
+ notify(ScanProgress{Phase:"grouping"})
+ gs:=group(ts)
+ r.Groups=refineGroupsWithProgress(gs,decoder,notify)
+ notify(ScanProgress{Phase:"complete",Done:r.Count,Total:r.Count})
+ return r
+}
+// Bound UI updates, never hide phase transitions or completion.
+func scanReporter(w io.Writer)func(ScanProgress){
+ enc:=json.NewEncoder(w);var last time.Time;phase:=""
+ return func(p ScanProgress){
+  now:=time.Now()
+  if p.Phase!=phase||p.Phase=="complete"||(p.Total>0&&p.Done==p.Total)||now.Sub(last)>=150*time.Millisecond{
+   _=enc.Encode(p);last=now;phase=p.Phase
+  }
+ }
 }
 func safeName(s string)string{
  s=strings.Map(func(r rune)rune{if r=='/'||r=='\\'||r==':'||unicode.IsControl(r){return '-'};return r},s)
@@ -259,6 +292,6 @@ func main(){
  if len(os.Args)!=2{fmt.Fprintln(os.Stderr,"scan | copy");os.Exit(2)}
  decoder:="";self,e:=os.Executable();if e==nil{p:=filepath.Join(filepath.Dir(self),"flac-verifier");if s,e:=os.Lstat(p);e==nil&&s.Mode().IsRegular()&&s.Mode().Perm()&0111!=0{decoder=p}}
  var j Job;if e:=json.NewDecoder(io.LimitReader(os.Stdin,256<<20)).Decode(&j);e!=nil{fmt.Fprintln(os.Stderr,e);os.Exit(2)}
- enc:=json.NewEncoder(os.Stdout);switch os.Args[1]{case "scan":e=enc.Encode(scan(j.Roots,decoder));case "copy":e=enc.Encode(copyJob(j,decoder));case "spectrum":e=enc.Encode(analyzeSpectra(j,decoder));default:e=errors.New("unknown action")}
+ enc:=json.NewEncoder(os.Stdout);switch os.Args[1]{case "scan":e=enc.Encode(scanWithProgress(j.Roots,decoder,scanReporter(os.Stderr)));case "copy":e=enc.Encode(copyJob(j,decoder));case "spectrum":e=enc.Encode(analyzeSpectra(j,decoder));default:e=errors.New("unknown action")}
  if e!=nil{fmt.Fprintln(os.Stderr,e);os.Exit(1)}
 }

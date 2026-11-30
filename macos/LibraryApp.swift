@@ -47,7 +47,33 @@ extension Group {
 struct Report: Codable, Sendable { let groups: [Group], errors: [String], count: Int }
 struct Job: Codable, Sendable { let roots: [String], destination: String, tracks: [Track] }
 struct EngineError: LocalizedError { let message: String; var errorDescription: String? { message } }
-func engine<T: Decodable & Sendable>(_ action: String, _ job: Job, as type: T.Type) throws -> T {
+struct ScanProgress: Codable, Sendable {
+    let phase:String, done:Int, total:Int, current:String
+    var title:String {
+        switch phase {
+        case "discover": return "1/3 • Wyszukiwanie plików FLAC"
+        case "verify": return "2/3 • Skanowanie i weryfikacja audio"
+        case "grouping": return "3/3 • Grupowanie nagrań"
+        case "compare": return "3/3 • Porównywanie nagrań"
+        case "complete": return "Skanowanie zakończone"
+        default:return "Skanowanie"
+        }
+    }
+    var determinate:Bool {phase=="verify" || phase=="compare" || phase=="complete"}
+    var percent:Int {total>0 ? Int(100*Double(done)/Double(total)) : (determinate ? 100 : 0)}
+    var countLabel:String {
+        if phase=="discover" {return "Znaleziono: "+String(done)}
+        if phase=="grouping" {return ""}
+        return String(done)+"/"+String(total)+(phase=="compare" ? " grup" : " plików")+" • "+String(percent)+"%"
+    }
+}
+final class ScanRecorder: @unchecked Sendable {
+    private let lock=NSLock()
+    private var events:[ScanProgress]=[]
+    func append(_ value:ScanProgress){lock.lock();defer{lock.unlock()};events.append(value)}
+    func snapshot()->[ScanProgress]{lock.lock();defer{lock.unlock()};return events}
+}
+func engine<T: Decodable & Sendable>(_ action: String, _ job: Job, as type: T.Type, progress:(@Sendable (ScanProgress)->Void)?=nil) throws -> T {
     guard let exe = Bundle.main.executableURL?.deletingLastPathComponent().appendingPathComponent("flac-engine"),
           FileManager.default.isExecutableFile(atPath: exe.path) else { throw EngineError(message:"Brak silnika") }
     let fm = FileManager.default
@@ -61,8 +87,31 @@ func engine<T: Decodable & Sendable>(_ action: String, _ job: Job, as type: T.Ty
     defer { try? ih.close(); try? oh.close() }
     let process = Process(); process.executableURL=exe; process.arguments=[action]
     process.environment=["PATH":"/usr/bin:/bin","LANG":"en_US.UTF-8"]
-    process.standardInput=ih; process.standardOutput=oh; process.standardError=FileHandle.nullDevice
-    try process.run(); process.waitUntilExit()
+    process.standardInput=ih; process.standardOutput=oh
+    let progressPipe=progress == nil ? nil : Pipe()
+    if let pipe=progressPipe {process.standardError=pipe} else {process.standardError=FileHandle.nullDevice}
+    try process.run()
+    if let pipe=progressPipe,let progress=progress {
+        try? pipe.fileHandleForWriting.close()
+        defer {try? pipe.fileHandleForReading.close()}
+        var pending=Data()
+        let decoder=JSONDecoder()
+        do {
+            while let chunk=try pipe.fileHandleForReading.read(upToCount:4096),!chunk.isEmpty {
+                pending.append(chunk)
+                while let newline=pending.firstIndex(of:10) {
+                    let line=Data(pending[..<newline]);pending.removeSubrange(...newline)
+                    if let event=try? decoder.decode(ScanProgress.self,from:line){progress(event)}
+                }
+                if pending.count>65536{pending.removeAll()}
+            }
+        } catch {
+            if process.isRunning{process.terminate()}
+            process.waitUntilExit()
+            throw error
+        }
+    }
+    process.waitUntilExit()
     guard process.terminationStatus==0 else { throw EngineError(message:"Silnik zakończył pracę błędem \(process.terminationStatus)") }
     return try JSONDecoder().decode(type,from:Data(contentsOf:output))
 }
@@ -105,6 +154,8 @@ func verifyCopyGate() throws {
     @Published var filter=""
     @Published var selectedGroup:String?
     @Published var reviewsOnly=false
+    @Published var scanProgress:ScanProgress?
+    private var scanID:UUID?
     @Published var copyGate = CopyGate()
     @Published var copyTotal=0
     @Published var copyDone=0
@@ -129,19 +180,30 @@ func verifyCopyGate() throws {
         let panel=NSOpenPanel();panel.canChooseDirectories=true;panel.canChooseFiles=false;panel.allowsMultipleSelection = !destinationOnly
         if panel.runModal() == .OK {
             if destinationOnly {destination=panel.urls.first?.path ?? ""}
-            else {for u in panel.urls where !roots.contains(u.path){roots.append(u.path)};report=nil;selection=[];selectedGroup=nil}
+            else {for u in panel.urls where !roots.contains(u.path){roots.append(u.path)};report=nil;selection=[];selectedGroup=nil;scanProgress=nil}
         }
     }
     func scan(){
+        guard !busy else{return}
+        let id=UUID();scanID=id
+        scanProgress=ScanProgress(phase:"discover",done:0,total:0,current:"")
         let j=Job(roots:roots,destination:destination,tracks:[])
         copyTotal=0;copyDone=0;copyVerified=0;copyErrors=0;copyCurrent=""
         busy=true;status="Skanowanie i dekodowanie kontrolne…";report=nil;selection=[];selectedGroup=nil
         Task {
             do {
-                let r=try await Task.detached(priority:.utility){try engine("scan",j,as:Report.self)}.value
+                let receive: @Sendable (ScanProgress)->Void = { [weak self] event in
+                    Task { @MainActor in
+                        guard let self=self,self.scanID==id else{return}
+                        self.scanProgress=event
+                    }
+                }
+                let r=try await Task.detached(priority:.utility){try engine("scan",j,as:Report.self,progress:receive)}.value
+                scanID=nil
+                scanProgress=ScanProgress(phase:"complete",done:r.count,total:r.count,current:"")
                 report=r;selection=Set(r.groups.compactMap{$0.recommended});selectedGroup=r.groups.first?.id
                 status="Przeskanowano \(r.count) plików; grupy: \(r.groups.count); błędy: \(r.errors.count); ręczna kontrola: \(r.groups.filter{$0.kind == "review"}.count)."
-            } catch {status=error.localizedDescription}
+            } catch {scanID=nil;scanProgress=nil;status=error.localizedDescription}
             busy=false
         }
     }
@@ -151,7 +213,7 @@ func verifyCopyGate() throws {
         guard !ts.isEmpty,!destination.isEmpty else {return}
         let sourceRoots=roots, target=destination
         copyTotal=ts.count;copyDone=0;copyVerified=0;copyErrors=0;copyCurrent=""
-        copyGate.start();busy=true;status="Kopiowanie bez zmian danych audio…"
+        scanProgress=nil;copyGate.start();busy=true;status="Kopiowanie bez zmian danych audio…"
         Task {
             var failures:[String]=[]
             for t in ts {
@@ -203,12 +265,12 @@ func verifyCopyGate() throws {
     }
     var body: some View {
         VStack(alignment:.leading,spacing:12){
-            HStack {Text("FLAC Library Manager").font(.title2.bold());Spacer();Text("R4 • TEST • Copy only").foregroundStyle(.secondary)}
+            HStack {Text("FLAC Library Manager").font(.title2.bold());Spacer();Text("R5 • TEST • Copy only").foregroundStyle(.secondary)}
             HStack(alignment:.top){
                 VStack(alignment:.leading){
                     Text("Źródła (tylko odczyt)").font(.headline)
                     ScrollView {ForEach(m.roots,id:\.self){r in
-                        HStack{Text(r).lineLimit(1).truncationMode(.middle);Spacer();Button("Usuń z listy"){m.roots.removeAll{$0==r};m.report=nil;m.selection=[]}.buttonStyle(.borderless)}
+                        HStack{Text(r).lineLimit(1).truncationMode(.middle);Spacer();Button("Usuń z listy"){m.roots.removeAll{$0==r};m.report=nil;m.selection=[];m.scanProgress=nil}.buttonStyle(.borderless)}
                     }}
                     Button("Dodaj foldery…"){m.folders(destinationOnly:false)}
                 }.frame(maxWidth:.infinity)
@@ -272,7 +334,7 @@ func verifyCopyGate() throws {
                                         Text(t.artist+" – "+t.title).font(.headline)
                                     }.disabled(t.integrity != "verified" || m.busy)
                                     if g.recommended == t.path {
-                                        Text("Rekomendowana kopia • \(g.kind == "exact" ? "identyczne PCM, ranking metadanych i okładki" : g.kind == "quality" ? "porównanie próbek i głębi bitowej" : g.kind == "full" ? "potwierdzony fragment PCM" : "brak dopasowania w R4")").font(.caption).foregroundStyle(.green)
+                                        Text("Rekomendowana kopia • \(g.kind == "exact" ? "identyczne PCM, ranking metadanych i okładki" : g.kind == "quality" ? "porównanie próbek i głębi bitowej" : g.kind == "full" ? "potwierdzony fragment PCM" : "brak dopasowania w R5")").font(.caption).foregroundStyle(.green)
                                     }
                                     Text("Punktacja metadanych: \(t.metadataScore)/11").font(.caption).foregroundStyle(.secondary)
                                     Text(t.path).font(.caption).textSelection(.enabled)
@@ -313,12 +375,28 @@ func verifyCopyGate() throws {
                     if !m.copyCurrent.isEmpty { Text(m.copyCurrent).font(.caption).lineLimit(1) }
                     Text("Poprawne: \(m.copyVerified) • błędy: \(m.copyErrors) • pauza i anulowanie po bieżącym pliku").font(.caption).foregroundStyle(.secondary)
                 }.padding(8)
-            } else if m.busy {ProgressView().controlSize(.small)}
+            } else if let p=m.scanProgress {
+                VStack(alignment:.leading,spacing:5){
+                    HStack{
+                        Text(p.title).font(.headline)
+                        Spacer()
+                        Text(p.countLabel).monospacedDigit()
+                    }
+                    if p.determinate {
+                        ProgressView(value:p.total>0 ? Double(p.done):1,total:Double(max(1,p.total))).progressViewStyle(.linear)
+                    } else {
+                        ProgressView().progressViewStyle(.linear)
+                    }
+                    if !p.current.isEmpty{
+                        Text(URL(fileURLWithPath:p.current).lastPathComponent).font(.caption).lineLimit(1).truncationMode(.middle)
+                    }
+                }.padding(8)
+            } else if m.busy {ProgressView().progressViewStyle(.linear)}
             ScrollView {
                 Text(m.status).font(.caption).textSelection(.enabled)
                 if let r=m.report,!r.errors.isEmpty{DisclosureGroup("Błędy skanowania"){ForEach(Array(r.errors.enumerated()),id:\.offset){_,e in Text(e).font(.caption)}}}
             }.frame(maxHeight:90)
-            Text("R4: PCM, tagi, ISRC, porównanie głębi bitowej i dokładnych fragmentów brzegowych. Pozostałe przypadki: decyzja ręczna.").font(.caption).foregroundStyle(.secondary)
+            Text("R5: PCM, tagi, ISRC, porównanie głębi bitowej i dokładnych fragmentów brzegowych. Pozostałe przypadki: decyzja ręczna.").font(.caption).foregroundStyle(.secondary)
         }.padding(16).frame(minWidth:900,minHeight:580).confirmationDialog("Kopiowanie do MASTER",isPresented:$confirm){
             if m.omittedGroups > 0 {
                 Button("Kopiuj mimo pominiętych grup"){m.copy()}
@@ -337,7 +415,11 @@ func verifyCopyGate() throws {
         if args.count==4 && args[1]=="--smoke-test" {
             do {
                 try verifyCopyGate()
-                let r=try engine("scan",Job(roots:[args[2]],destination:args[3],tracks:[]),as:Report.self)
+                let recorder=ScanRecorder()
+                let r=try engine("scan",Job(roots:[args[2]],destination:args[3],tracks:[]),as:Report.self,progress:{recorder.append($0)})
+                let events=recorder.snapshot()
+                guard events.first?.phase=="discover",events.contains(where:{$0.phase=="verify"&&$0.total==2}),events.contains(where:{$0.phase=="compare"}),events.last?.phase=="complete",events.last?.done==2 else{throw EngineError(message:"Scan progress IPC regression")}
+                print("Scan progress IPC smoke PASS")
                 guard r.count==2,r.errors.isEmpty,r.groups.count==1,r.groups[0].kind=="exact",let chosen=r.groups[0].tracks.first(where:{$0.path==r.groups[0].recommended}) else {throw EngineError(message:"Smoke scan failed")}
                 let spectra=try engine("spectrum",Job(roots:[args[2]],destination:"",tracks:r.groups[0].tracks),as:SpectrumResponse.self)
                 guard spectra.error.isEmpty,spectra.plots.count==2,spectra.plots[0].png==spectra.plots[1].png,NSImage(data:spectra.plots[0].png) != nil else {throw EngineError(message:"Spectrum smoke failed: "+spectra.error)}
