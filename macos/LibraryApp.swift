@@ -10,6 +10,10 @@ struct Track: Codable, Identifiable, Sendable {
     let tags: [String: [String]], cover: Bool, coverWidth: UInt32, coverHeight: UInt32, lyrics: Bool, integrity: String
     var title: String { tags["TITLE"]?.first ?? URL(fileURLWithPath:path).lastPathComponent }
     var artist: String { tags["ARTIST"]?.joined(separator:", ") ?? "" }
+    var displayTitle: String {
+        let performers = artist.trimmingCharacters(in:.whitespacesAndNewlines)
+        return (performers.isEmpty ? "Nieznany wykonawca" : performers)+" – "+title
+    }
     var metadataScore: Int {
         let keys = ["TITLE","ARTIST","ALBUM","DATE","GENRE","ISRC","TRACKNUMBER"]
         return keys.filter{ !(tags[$0]?.first ?? "").isEmpty }.count + (lyrics ? 2 : 0) + (cover ? 2 : 0)
@@ -149,7 +153,7 @@ func verifyCopyGate() throws {
             if !failures.isEmpty {status+="\n"+failures.joined(separator:"\n")}
         }
     }
-    var groups:[Group]{(report?.groups ?? []).filter{g in (!reviewsOnly || g.kind=="review") && (filter.isEmpty || g.tracks.contains{($0.artist+" "+$0.title+" "+$0.path).localizedCaseInsensitiveContains(filter)})}}
+    var groups:[Group]{(report?.groups ?? []).filter{g in (!reviewsOnly || g.kind=="review") && (filter.isEmpty || g.tracks.contains{($0.displayTitle+" "+$0.artist+" "+$0.title+" "+$0.path).localizedCaseInsensitiveContains(filter)})}}
     func select(_ t:Track,in g:Group,value:Bool) {
         if value {if g.kind=="exact" {for other in g.tracks {selection.remove(other.path)}};selection.insert(t.path)}
         else {selection.remove(t.path)}
@@ -184,7 +188,7 @@ func verifyCopyGate() throws {
             HSplitView {
                 List(m.groups,selection:$m.selectedGroup){g in
                     VStack(alignment:.leading){
-                        Text(g.tracks.first?.title ?? "").lineLimit(2)
+                        Text(g.tracks.first?.displayTitle ?? "").lineLimit(2)
                         Text("\(g.tracks.count) • \(g.kind)").font(.caption).foregroundStyle(.secondary)
                     }.tag(g.id)
                 }.frame(minWidth:220)
