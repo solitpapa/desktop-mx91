@@ -72,7 +72,7 @@ struct SpectrumRequest: Identifiable {
                     VStack(spacing:5){
                         Text("dBFS").font(.caption)
                         HStack(spacing:4){
-                            LinearGradient(colors:[Color(red:1,green:1,blue:190.0/255),.orange,.red,.purple,.blue,Color(red:30.0/255,green:5.0/255,blue:75.0/255),.black],startPoint:.top,endPoint:.bottom).frame(width:16)
+                            LinearGradient(colors:[Color(red:1,green:1,blue:190.0/255),Color(red:1,green:170.0/255,blue:25.0/255),Color(red:230.0/255,green:55.0/255,blue:50.0/255),Color(red:135.0/255,green:30.0/255,blue:155.0/255),Color(red:25.0/255,green:35.0/255,blue:155.0/255),Color(red:30.0/255,green:5.0/255,blue:75.0/255),.black],startPoint:.top,endPoint:.bottom).frame(width:16)
                             VStack {ForEach([0,-20,-40,-60,-80,-100],id:\.self){db in Text("\(db)").font(.caption2);if db != -100{Spacer(minLength:0)}}}
                         }.frame(height:300)
                     }
