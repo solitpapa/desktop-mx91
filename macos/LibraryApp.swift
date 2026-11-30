@@ -161,9 +161,10 @@ func verifyCopyGate() throws {
 }
 @MainActor struct LibraryView: View {
     @StateObject var m=Model(); @State private var confirm=false
+    @State private var spectrumRequest:SpectrumRequest?
     var body: some View {
         VStack(alignment:.leading,spacing:12){
-            HStack {Text("FLAC Library Manager").font(.title2.bold());Spacer();Text("R2 • TEST • Copy only").foregroundStyle(.secondary)}
+            HStack {Text("FLAC Library Manager").font(.title2.bold());Spacer();Text("R3 • TEST • Copy only").foregroundStyle(.secondary)}
             HStack(alignment:.top){
                 VStack(alignment:.leading){
                     Text("Źródła (tylko odczyt)").font(.headline)
@@ -196,16 +197,18 @@ func verifyCopyGate() throws {
                     if let g=m.report?.groups.first(where:{$0.id==m.selectedGroup}) {
                         VStack(alignment:.leading,spacing:12){
                             Text(g.reason).font(.callout)
+                            Button("Porównaj widma…"){spectrumRequest=SpectrumRequest(tracks:g.tracks,roots:m.roots,initial:nil)}.disabled(m.busy || !g.tracks.contains{$0.integrity=="verified"})
                             ForEach(g.tracks){t in
                                 VStack(alignment:.leading,spacing:4){
                                     Toggle(isOn:Binding(get:{m.selection.contains(t.path)},set:{m.select(t,in:g,value:$0)})){
                                         Text(t.artist+" – "+t.title).font(.headline)
                                     }.disabled(t.integrity != "verified" || m.busy)
                                     if g.recommended == t.path {
-                                        Text("Rekomendowana kopia • \(g.kind == "exact" ? "identyczne PCM, ranking metadanych i okładki" : "brak dopasowania w R2")").font(.caption).foregroundStyle(.green)
+                                        Text("Rekomendowana kopia • \(g.kind == "exact" ? "identyczne PCM, ranking metadanych i okładki" : "brak dopasowania w R3")").font(.caption).foregroundStyle(.green)
                                     }
                                     Text("Punktacja metadanych: \(t.metadataScore)/11").font(.caption).foregroundStyle(.secondary)
                                     Text(t.path).font(.caption).textSelection(.enabled)
+                                    Button("Widmo…"){spectrumRequest=SpectrumRequest(tracks:g.tracks,roots:m.roots,initial:t.path)}.disabled(m.busy || t.integrity != "verified")
                                     Text("\(t.duration) • \(t.bits) bit / \(t.rate) Hz • \(t.channels) ch • \(Int(t.bitrate)) kb/s • PCM \(t.pcmRate) kb/s")
                                     Text("\(ByteCountFormatter.string(fromByteCount:t.size,countStyle:.file)) • okładka: \(t.cover ? "\(t.coverWidth)×\(t.coverHeight) (deklarowane)" : "brak") • lyrics: \(t.lyrics ? "tak" : "nie") • \(t.integrity)")
                                     Text(t.md5.allSatisfy{$0 == "0"} ? "MD5: brak w pliku (dekodowanie + SHA-256 PCM)" : "MD5: zapisane w STREAMINFO").font(.caption).foregroundStyle(.secondary)
@@ -247,8 +250,9 @@ func verifyCopyGate() throws {
                 Text(m.status).font(.caption).textSelection(.enabled)
                 if let r=m.report,!r.errors.isEmpty{DisclosureGroup("Błędy skanowania"){ForEach(Array(r.errors.enumerated()),id:\.offset){_,e in Text(e).font(.caption)}}}
             }.frame(maxHeight:90)
-            Text("R2: dopasowanie PCM/tagi/ISRC. Różne nagrania wymagają decyzji ręcznej. Brak oceny autentycznego Hi-Res.").font(.caption).foregroundStyle(.secondary)
+            Text("R3: dopasowanie PCM/tagi/ISRC. Różne nagrania wymagają decyzji ręcznej. Brak oceny autentycznego Hi-Res.").font(.caption).foregroundStyle(.secondary)
         }.padding(16).frame(minWidth:900,minHeight:580).confirmationDialog("Kopiować wybrane pliki? Źródła pozostaną nienaruszone.",isPresented:$confirm){Button("Kopiuj"){m.copy()};Button("Anuluj",role:.cancel){}}
+            .sheet(item:$spectrumRequest){request in SpectrogramView(request:request)}
     }
 }
 @main @MainActor struct LibraryApp: App {
@@ -259,6 +263,9 @@ func verifyCopyGate() throws {
                 try verifyCopyGate()
                 let r=try engine("scan",Job(roots:[args[2]],destination:args[3],tracks:[]),as:Report.self)
                 guard r.count==2,r.errors.isEmpty,r.groups.count==1,r.groups[0].kind=="exact",let chosen=r.groups[0].tracks.first(where:{$0.path==r.groups[0].recommended}) else {throw EngineError(message:"Smoke scan failed")}
+                let spectra=try engine("spectrum",Job(roots:[args[2]],destination:"",tracks:r.groups[0].tracks),as:SpectrumResponse.self)
+                guard spectra.error.isEmpty,spectra.plots.count==2,spectra.plots[0].png==spectra.plots[1].png,NSImage(data:spectra.plots[0].png) != nil else {throw EngineError(message:"Spectrum smoke failed: "+spectra.error)}
+                print("Native spectrogram smoke PASS")
                 let failures=try engine("copy",Job(roots:[args[2]],destination:args[3],tracks:[chosen]),as:[String].self)
                 guard failures.isEmpty else {throw EngineError(message:failures.joined(separator:"; "))}
                 print("Native application engine smoke PASS");exit(0)

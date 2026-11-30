@@ -40,7 +40,7 @@ mac="$app/Contents/MacOS"
 mkdir -p "$mac" "$app/Contents/Resources"
 cp "$verifier" "$mac/flac-verifier"
 CGO_ENABLED=0 GOOS=darwin GOARCH=arm64 go build -trimpath -buildvcs=false -o "$mac/flac-engine" .
-xcrun swiftc -swift-version 5 -parse-as-library -target arm64-apple-macos14.0 -O macos/LibraryApp.swift -o "$mac/FLAC Library Manager"
+xcrun swiftc -swift-version 5 -parse-as-library -target arm64-apple-macos14.0 -O macos/LibraryApp.swift macos/SpectrogramView.swift -o "$mac/FLAC Library Manager"
 cat > "$app/Contents/Info.plist" <<'PLIST'
 <?xml version="1.0" encoding="UTF-8"?>
 <!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
@@ -50,8 +50,8 @@ cat > "$app/Contents/Info.plist" <<'PLIST'
 <key>CFBundleIdentifier</key><string>local.desktop.mx91.flaclibrary</string>
 <key>CFBundleExecutable</key><string>FLAC Library Manager</string>
 <key>CFBundlePackageType</key><string>APPL</string>
-<key>CFBundleShortVersionString</key><string>0.2.0</string>
-<key>CFBundleVersion</key><string>2</string>
+<key>CFBundleShortVersionString</key><string>0.3.0</string>
+<key>CFBundleVersion</key><string>3</string>
 <key>LSMinimumSystemVersion</key><string>14.0</string>
 <key>NSHighResolutionCapable</key><true/>
 </dict></plist>
@@ -103,10 +103,10 @@ cp "$work/flac-1.5.0.tar.xz" "$work/package/"
 cp "$work/flac-1.5.0"/COPYING* "$work/package/"
 cp dist/*.txt "$work/package/"
 # Always provide a verified macOS ZIP; image creation may fail on hosted runners.
-ditto -c -k --sequesterRsrc --keepParent "$app" dist/FLAC-Library-Manager-R2-arm64-TEST.zip
-unzip -tq dist/FLAC-Library-Manager-R2-arm64-TEST.zip
+ditto -c -k --sequesterRsrc --keepParent "$app" dist/FLAC-Library-Manager-R3-arm64-TEST.zip
+unzip -tq dist/FLAC-Library-Manager-R3-arm64-TEST.zip
 mkdir -p "$work/extracted" "$work/master2"
-ditto -x -k dist/FLAC-Library-Manager-R2-arm64-TEST.zip "$work/extracted"
+ditto -x -k dist/FLAC-Library-Manager-R3-arm64-TEST.zip "$work/extracted"
 unpacked="$work/extracted/FLAC Library Manager.app"
 test -d "$unpacked"
 codesign --verify --deep --strict --verbose=2 "$unpacked" 2>&1 | tee dist/archive-audit.txt
@@ -122,10 +122,10 @@ assert h(b[0]) in {h(f) for f in a}
 print("Verified archive extraction and byte-identical copy.")
 PY
 # Best-effort DMG; a failed disk-image operation cannot invalidate the checked ZIP.
-if hdiutil create -volname 'FLAC Library Manager R2 TEST' -srcfolder "$work/package" -fs HFS+ -format UDZO -ov dist/FLAC-Library-Manager-R2-arm64-TEST.dmg && hdiutil verify dist/FLAC-Library-Manager-R2-arm64-TEST.dmg; then
+if hdiutil create -volname 'FLAC Library Manager R3 TEST' -srcfolder "$work/package" -fs HFS+ -format UDZO -ov dist/FLAC-Library-Manager-R3-arm64-TEST.dmg && hdiutil verify dist/FLAC-Library-Manager-R3-arm64-TEST.dmg; then
  echo "DMG verified"
 else
- rm -f dist/FLAC-Library-Manager-R2-arm64-TEST.dmg
+ rm -f dist/FLAC-Library-Manager-R3-arm64-TEST.dmg
  echo "DMG unavailable; independently verified ZIP retained"
 fi
-(cd dist && shasum -a 256 FLAC-Library-Manager-R2-arm64-TEST.* > SHA256SUMS.txt)
+(cd dist && shasum -a 256 FLAC-Library-Manager-R3-arm64-TEST.* > SHA256SUMS.txt)
