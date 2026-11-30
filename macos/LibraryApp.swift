@@ -46,7 +46,11 @@ extension Group {
     }
 }
 struct Report: Codable, Sendable { let groups: [Group], errors: [String], count: Int, ignoredAppleDouble: Int }
-struct Job: Codable, Sendable { let roots: [String], destination: String, tracks: [Track] }
+struct Job: Codable, Sendable {
+    let roots: [String], destination: String, tracks: [Track]
+    var cleanup:[CleanupPlan]?=nil
+    var batch:String?=nil
+}
 struct EngineError: LocalizedError { let message: String; var errorDescription: String? { message } }
 struct ScanProgress: Codable, Sendable {
     let phase:String, done:Int, total:Int, current:String
@@ -146,6 +150,14 @@ func verifyCopyGate() throws {
     print("Copy pause/resume/cancel state regression PASS")
 }
 @MainActor final class Model: ObservableObject {
+    @Published var mode:WorkMode = .copy
+    @Published var removalMethod:RemovalMethod = .trash
+    @Published var cleanupEnabled=Set<String>()
+    @Published var cleanupProgress:ScanProgress?
+    @Published var cleanupBatch=""
+    @Published var cleanupSummary=""
+    var cleanupID:UUID?
+    var savedChoices:[String:Set<String>]=[:]
     @Published var roots:[String]=[]
     @Published var destination=""
     @Published var report:Report?
@@ -178,10 +190,10 @@ func verifyCopyGate() throws {
         }
     }
     func folders(destinationOnly:Bool){
-        let panel=NSOpenPanel();panel.canChooseDirectories=true;panel.canChooseFiles=false;panel.allowsMultipleSelection = !destinationOnly
+        let panel=NSOpenPanel();panel.canChooseDirectories=true;panel.canChooseFiles=false;panel.allowsMultipleSelection = !destinationOnly && mode == .copy
         if panel.runModal() == .OK {
             if destinationOnly {destination=panel.urls.first?.path ?? ""}
-            else {for u in panel.urls where !roots.contains(u.path){roots.append(u.path)};report=nil;selection=[];selectedGroup=nil;scanProgress=nil}
+            else {if mode == .clean {roots=[]};for u in panel.urls where !roots.contains(u.path){roots.append(u.path)};invalidateReport()}
         }
     }
     func scan(){
@@ -190,7 +202,8 @@ func verifyCopyGate() throws {
         scanProgress=ScanProgress(phase:"discover",done:0,total:0,current:"")
         let j=Job(roots:roots,destination:destination,tracks:[])
         copyTotal=0;copyDone=0;copyVerified=0;copyErrors=0;copyCurrent=""
-        busy=true;status="Skanowanie i dekodowanie kontrolne…";report=nil;selection=[];selectedGroup=nil
+        busy=true;status="Skanowanie i dekodowanie kontrolne…";report=nil;selection=[];selectedGroup=nil;cleanupEnabled=[];savedChoices=[:];cleanupProgress=nil
+        let action=mode == .clean ? "scan-clean" : "scan"
         Task {
             do {
                 let receive: @Sendable (ScanProgress)->Void = { [weak self] event in
@@ -199,17 +212,17 @@ func verifyCopyGate() throws {
                         self.scanProgress=event
                     }
                 }
-                let r=try await Task.detached(priority:.utility){try engine("scan",j,as:Report.self,progress:receive)}.value
+                let r=try await Task.detached(priority:.utility){try engine(action,j,as:Report.self,progress:receive)}.value
                 scanID=nil
                 scanProgress=ScanProgress(phase:"complete",done:r.count,total:r.count,current:"")
-                report=r;selection=Set(r.groups.compactMap{$0.recommended});selectedGroup=r.groups.first?.id
+                report=r;initializeSelections(r);selectedGroup=r.groups.first(where:{category($0) == .review})?.id ?? r.groups.first?.id
                 status="Przeskanowano \(r.count) plików; grupy: \(r.groups.count); błędy: \(r.errors.count); ręczna kontrola: \(r.groups.filter{$0.kind == "review"}.count). Pominięte techniczne AppleDouble: \(r.ignoredAppleDouble)."
             } catch {scanID=nil;scanProgress=nil;status=error.localizedDescription}
             busy=false
         }
     }
     func copy(){
-        guard !busy else {return}
+        guard !busy,mode == .copy else {return}
         let ts=report?.groups.flatMap{$0.tracks}.filter{selection.contains($0.path)} ?? []
         guard !ts.isEmpty,!destination.isEmpty else {return}
         let sourceRoots=roots, target=destination
@@ -237,24 +250,42 @@ func verifyCopyGate() throws {
         }
     }
     var omittedGroups:Int {(report?.groups ?? []).filter{g in !g.tracks.contains{selection.contains($0.path)}}.count}
-    var unresolvedGroups:Int {(report?.groups ?? []).filter{g in g.category == .review && !g.tracks.contains{selection.contains($0.path)}}.count}
-    var groups:[Group]{(report?.groups ?? []).filter{g in (!reviewsOnly || g.kind=="review") && (filter.isEmpty || g.tracks.contains{($0.displayTitle+" "+$0.artist+" "+$0.title+" "+$0.path).localizedCaseInsensitiveContains(filter)})}}
+    var unresolvedGroups:Int {(report?.groups ?? []).filter{g in category(g) == .review && !g.tracks.contains{selection.contains($0.path)}}.count}
+    var groups:[Group]{(report?.groups ?? []).filter{g in (!reviewsOnly || category(g) == .review) && (filter.isEmpty || g.tracks.contains{($0.displayTitle+" "+$0.artist+" "+$0.title+" "+$0.path).localizedCaseInsensitiveContains(filter)})}}
     func select(_ t:Track,in g:Group,value:Bool) {
-        if value {if g.kind=="exact" || g.kind=="quality" || g.kind=="full" {for other in g.tracks {selection.remove(other.path)}};selection.insert(t.path)}
-        else {selection.remove(t.path)}
+        guard !busy,t.integrity=="verified" else{return}
+        if mode == .clean {
+            guard cleanEligible(g) else{return}
+            if value {
+                if g.kind=="exact" || g.kind=="quality" {for other in g.tracks{selection.remove(other.path)}}
+                selection.insert(t.path)
+            }else{selection.remove(t.path)}
+            cleanupEnabled.remove(g.id)
+            if autoClean(g) && validKeep(g) {cleanupEnabled.insert(g.id)}
+        } else {
+            if value {if g.kind=="exact" || g.kind=="quality" || g.kind=="full" {for other in g.tracks {selection.remove(other.path)}};selection.insert(t.path)}
+            else {selection.remove(t.path)}
+            let selected=Set(g.tracks.map(\.path)).intersection(selection)
+            if !selected.isEmpty{savedChoices[g.id]=selected}
+        }
     }
 }
 @MainActor struct LibraryView: View {
     @StateObject var m=Model(); @State private var confirm=false
+    @State private var confirmClean=false
+    @State private var confirmUndo=false
+    @State private var permanentText=""
     @StateObject private var comparison=ComparisonWindow()
     @AppStorage("showArtworks") private var showArtworks=true
     func openComparison(_ group:Group,initial:String?){
-        let request=SpectrumRequest(tracks:group.tracks,roots:m.roots,initial:initial,chosen:m.selection,showArt:showArtworks)
+        let openedMode=m.mode
+        let request=SpectrumRequest(tracks:group.tracks,roots:m.roots,initial:initial,chosen:m.selection,showArt:showArtworks,cleaning:openedMode == .clean)
         comparison.present(request){path,displayed in
-            guard !m.busy,let live=m.report?.groups.first(where:{$0.id==group.id}),
+            guard !m.busy,m.mode == openedMode,let live=m.report?.groups.first(where:{$0.id==group.id}),
                   live.tracks.map(\.fileSHA)==group.tracks.map(\.fileSHA),
                   live.tracks.map(\.path)==group.tracks.map(\.path),
                   let chosen=live.tracks.first(where:{$0.path==path&&$0.integrity=="verified"}) else{return false}
+            if m.mode == .clean && !m.cleanEligible(live){return false}
             for p in displayed{m.selection.remove(p)}
             m.select(chosen,in:live,value:true)
             return true
@@ -274,33 +305,55 @@ func verifyCopyGate() throws {
     }
     func setExpanded(_ value:Bool){showReview=value;showDuplicates=value;showUnique=value;showDamaged=value}
     func nextReview(after g:Group){
-        let candidates=m.groups.filter{$0.category == .review && !$0.tracks.contains{m.selection.contains($0.path)}}
+        let candidates=m.groups.filter{m.category($0) == .review && !m.isIncluded($0)}
         if let n=candidates.first(where:{$0.id != g.id}){m.selectedGroup=n.id}
     }
     var body: some View {
         VStack(alignment:.leading,spacing:12){
-            HStack {Text("FLAC Library Manager").font(.title2.bold());Spacer();Text("R8 • TEST • Copy only").foregroundStyle(.secondary)}
+            HStack {Text("FLAC Library Manager").font(.title2.bold());Spacer();Text("R9 • TEST").foregroundStyle(.secondary)}
+            Picker("Tryb pracy",selection:Binding(get:{m.mode},set:{m.changeMode($0)})){
+                Text("Kopiowanie do MASTER").tag(WorkMode.copy)
+                Text("Usuwanie duplikatów").tag(WorkMode.clean)
+            }.pickerStyle(.segmented).disabled(m.busy)
             HStack(alignment:.top){
                 VStack(alignment:.leading){
-                    Text("Źródła (tylko odczyt)").font(.headline)
+                    Text(m.mode == .copy ? "Źródła (tylko odczyt)" : "Folder do uporządkowania").font(.headline)
                     ScrollView {ForEach(m.roots,id:\.self){r in
-                        HStack{Text(r).lineLimit(1).truncationMode(.middle);Spacer();Button("Usuń z listy"){m.roots.removeAll{$0==r};m.report=nil;m.selection=[];m.scanProgress=nil}.buttonStyle(.borderless)}
+                        HStack{Text(r).lineLimit(1).truncationMode(.middle);Spacer();Button("Usuń z listy"){m.roots.removeAll{$0==r};m.invalidateReport()}.buttonStyle(.borderless)}
                     }}
-                    Button("Dodaj foldery…"){m.folders(destinationOnly:false)}
+                    Button(m.mode == .copy ? "Dodaj foldery…" : "Wybierz folder…"){m.folders(destinationOnly:false)}
                 }.frame(maxWidth:.infinity)
                 Divider()
-                VStack(alignment:.leading){
-                    Text("MASTER").font(.headline);Text(m.destination.isEmpty ? "Nie wybrano" : m.destination).lineLimit(2)
-                    Button("Wybierz folder…"){m.folders(destinationOnly:true)}
-                }.frame(maxWidth:.infinity,alignment:.leading)
+                if m.mode == .copy{
+                    VStack(alignment:.leading){
+                        Text("MASTER").font(.headline);Text(m.destination.isEmpty ? "Nie wybrano" : m.destination).lineLimit(2)
+                        Button("Wybierz folder…"){m.folders(destinationOnly:true)}
+                    }.frame(maxWidth:.infinity,alignment:.leading)
+                }else{
+                    VStack(alignment:.leading,spacing:6){
+                        Text("Sposób usuwania").font(.headline)
+                        Picker("Sposób",selection:$m.removalMethod){ForEach(RemovalMethod.allCases){v in Text(v.rawValue).tag(v)}}.labelsHidden()
+                        Text("Tylko pliki bezpośrednio w folderze. Podfoldery i ostatnie kopie są chronione.").font(.caption).foregroundStyle(.secondary)
+                        Button("Cofnij ostatnią kwarantannę…"){confirmUndo=true}.disabled(m.roots.count != 1)
+                    }.frame(maxWidth:.infinity,alignment:.leading)
+                }
             }.frame(height:135).disabled(m.busy)
             HStack {
                 Button("Skanuj"){m.scan()}.disabled(m.busy || m.roots.isEmpty)
                 TextField("Filtruj nagrania",text:$m.filter)
                 Toggle("Do weryfikacji",isOn:$m.reviewsOnly)
                 Toggle("Artworki",isOn:$showArtworks)
-                Spacer();Text("Wybrano: \(m.selection.count) • pominięte grupy: \(m.omittedGroups)")
-                Button("Kopiuj do MASTER…"){confirm=true}.disabled(m.busy || m.destination.isEmpty || m.selection.isEmpty)
+                Spacer()
+                if m.mode == .copy {
+                    Text("Wybrano: \(m.selection.count) • pominięte grupy: \(m.omittedGroups)")
+                    Button("Kopiuj do MASTER…"){confirm=true}.disabled(m.busy || m.destination.isEmpty || m.selection.isEmpty)
+                }else{
+                    Button(m.removalMethod.action+" (\(m.removeCount))"){permanentText="";confirmClean=true}
+                        .tint(.red).disabled(m.busy || m.removeCount==0 || !(m.report?.errors.isEmpty ?? false))
+                }
+            }
+            if m.mode == .clean,let r=m.report {
+                Text("Pliki: \(r.count) • do usunięcia: \(m.removeCount) • pozostanie: \(r.count-m.removeCount) • rozmiar: \(ByteCountFormatter.string(fromByteCount:m.removeBytes,countStyle:.file))").font(.callout.monospacedDigit())
             }
             if let r=m.report,!r.errors.isEmpty{
                 HStack{
@@ -316,36 +369,45 @@ func verifyCopyGate() throws {
             HSplitView {
                 VStack(alignment:.leading,spacing:4){
                     HStack{
+                        Button("Zaznacz rozstrzygnięte"){m.bulkSelect(true)}
+                        Button("Odznacz wszystkie"){m.bulkSelect(false)}
+                    }.buttonStyle(.borderless).font(.caption).disabled(m.busy || m.report==nil)
+                    Text("Zaznaczanie obejmuje także ukryte przez filtr.").font(.caption2).foregroundStyle(.secondary)
+                    HStack{
                         Button("Rozwiń wszystkie"){setExpanded(true)}
                         Button("Zwiń wszystkie"){setExpanded(false)}
                     }.buttonStyle(.borderless).font(.caption)
                     List(selection:$m.selectedGroup){
                         ForEach(GroupCategory.allCases){cat in
-                            let entries=m.groups.filter{$0.category==cat}.sorted{($0.tracks.first?.displayTitle ?? "").localizedStandardCompare($1.tracks.first?.displayTitle ?? "") == .orderedAscending}
+                            let entries=m.groups.filter{m.category($0)==cat}.sorted{($0.tracks.first?.displayTitle ?? "").localizedStandardCompare($1.tracks.first?.displayTitle ?? "") == .orderedAscending}
                             if !entries.isEmpty || !m.reviewsOnly {
                                 Section {
                                     if expanded(cat).wrappedValue {
                                         ForEach(entries){g in
                                             HStack(spacing:8){
+                                                SelectionMark(state:m.groupMark(g),enabled:!m.busy && m.canToggle(g)){m.toggleGroup(g)}
                                                 if showArtworks,let t=g.tracks.first(where:{m.selection.contains($0.path)}) ?? g.tracks.first {
                                                     ArtworkBitmap(track:t,roots:m.roots,side:36)
                                                 }
                                                 VStack(alignment:.leading,spacing:2){
                                                     Text(g.tracks.first?.displayTitle ?? "").lineLimit(2)
-                                                    Text("\(g.tracks.count) • \(g.kind) • \(g.tracks.filter{m.selection.contains($0.path)}.count) wybrano").font(.caption).foregroundStyle(.secondary)
+                                                    Text(m.groupSubtitle(g)).font(.caption).foregroundStyle(.secondary)
                                                 }
                                             }.tag(g.id)
                                         }
                                     }
                                 } header: {
-                                    Button{
-                                        expanded(cat).wrappedValue.toggle()
-                                    }label:{
-                                        HStack{
-                                            Image(systemName:expanded(cat).wrappedValue ? "chevron.down" : "chevron.right")
-                                            Text(cat.title).lineLimit(2);Spacer();Text("\(entries.count)")
-                                        }.contentShape(Rectangle())
-                                    }.buttonStyle(.plain)
+                                    HStack(spacing:6){
+                                        SelectionMark(state:m.sectionMark(cat),enabled:!m.busy && m.canToggleSection(cat)){m.toggleSection(cat)}
+                                        Button{
+                                            expanded(cat).wrappedValue.toggle()
+                                        }label:{
+                                            HStack{
+                                                Image(systemName:expanded(cat).wrappedValue ? "chevron.down" : "chevron.right")
+                                                Text(cat.title).lineLimit(2);Spacer();Text(m.sectionCount(cat))
+                                            }.contentShape(Rectangle())
+                                        }.buttonStyle(.plain)
+                                    }
                                 }
                             }
                         }
@@ -355,7 +417,13 @@ func verifyCopyGate() throws {
                     if let g=m.report?.groups.first(where:{$0.id==m.selectedGroup}) {
                         VStack(alignment:.leading,spacing:12){
                             Text(g.reason).font(.callout)
-                            if g.category == .review {
+                            if m.mode == .clean {
+                                if m.cleanEligible(g) {
+                                    Toggle("Zatwierdzam zachowanie wybranych kopii i przeniesienie pozostałych",isOn:Binding(get:{m.cleanupEnabled.contains(g.id)},set:{m.approveCleanup(g,$0)}))
+                                        .disabled(m.busy || !m.validKeep(g))
+                                    if !m.autoClean(g){Text("Różne wersje / niepotwierdzona zgodność: decyzja ręczna.").font(.caption).foregroundStyle(.orange)}
+                                }else{Text("Grupa chroniona przed usunięciem").font(.caption.bold()).foregroundStyle(.green)}
+                            }else if m.category(g) == .review {
                                 Button("Zatwierdź i przejdź dalej"){nextReview(after:g)}.disabled(m.busy || !g.tracks.contains{m.selection.contains($0.path)})
                             }
                             if g.tracks.filter({$0.integrity=="verified"}).count>=2 {
@@ -364,8 +432,14 @@ func verifyCopyGate() throws {
                             ForEach(g.tracks){t in
                                 VStack(alignment:.leading,spacing:4){
                                     Toggle(isOn:Binding(get:{m.selection.contains(t.path)},set:{m.select(t,in:g,value:$0)})){
-                                        Text(t.artist+" – "+t.title).font(.headline)
-                                    }.disabled(t.integrity != "verified" || m.busy)
+                                        VStack(alignment:.leading){
+                                            Text(t.artist+" – "+t.title).font(.headline)
+                                            if m.mode == .clean {
+                                                Text(m.cleanupLabel(t,g)).font(.caption.bold())
+                                                    .foregroundStyle(m.cleanupEnabled.contains(g.id) && !m.selection.contains(t.path) ? Color.red : Color.secondary)
+                                            }
+                                        }
+                                    }.disabled(t.integrity != "verified" || m.busy || (m.mode == .clean && !m.cleanEligible(g)))
                                     if g.recommended == t.path {
                                         Text("Rekomendowana kopia • \(g.kind == "exact" ? "identyczne PCM, ranking metadanych i okładki" : g.kind == "quality" ? "porównanie próbek i głębi bitowej" : g.kind == "full" ? "potwierdzony fragment PCM" : "brak dopasowania w R8")").font(.caption).foregroundStyle(.green)
                                     }
@@ -397,7 +471,13 @@ func verifyCopyGate() throws {
                     }else{Text("Wybierz grupę nagrań").foregroundStyle(.secondary).padding()}
                 }.frame(minWidth:480)
             }
-            if m.copyTotal > 0 {
+            if let p=m.cleanupProgress {
+                VStack(alignment:.leading,spacing:4){
+                    Text(p.phase=="compare" ? "Weryfikacja planu usuwania" : "Przenoszenie do kwarantanny").font(.headline)
+                    ProgressView(value:Double(p.done),total:Double(max(1,p.total)))
+                    Text("\(p.done)/\(p.total) • "+URL(fileURLWithPath:p.current).lastPathComponent).font(.caption).lineLimit(1)
+                }
+            }else if m.copyTotal > 0 {
                 VStack(alignment:.leading,spacing:5) {
                     HStack {
                         Text(m.copyPhaseLabel).font(.headline)
@@ -435,7 +515,7 @@ func verifyCopyGate() throws {
                 Text(m.status).font(.caption).textSelection(.enabled)
                 if let r=m.report,!r.errors.isEmpty{DisclosureGroup("Błędy skanowania"){ForEach(Array(r.errors.enumerated()),id:\.offset){_,e in Text(e).font(.caption)}}}
             }.frame(maxHeight:90)
-            Text("R8: PCM, tagi, ISRC, porównanie głębi bitowej i dokładnych fragmentów brzegowych. Pozostałe przypadki: decyzja ręczna.").font(.caption).foregroundStyle(.secondary)
+            Text("R9: PCM, tagi, ISRC, porównanie głębi bitowej i dokładnych fragmentów brzegowych. Pozostałe przypadki: decyzja ręczna.").font(.caption).foregroundStyle(.secondary)
         }.padding(16).frame(minWidth:900,minHeight:580).confirmationDialog("Kopiowanie do MASTER",isPresented:$confirm){
             if m.omittedGroups > 0 || (m.report?.errors.count ?? 0)>0 {
                 Button("Kopiuj mimo pominiętych grup lub błędów"){m.copy()}
@@ -445,7 +525,32 @@ func verifyCopyGate() throws {
         } message:{
             Text("Wybrano \(m.selection.count) plików. Bez wyboru: \(m.omittedGroups) grup, w tym \(m.unresolvedGroups) wymagających decyzji. Błędy skanowania: \(m.report?.errors.count ?? 0). Źródła pozostaną nienaruszone.")
         }
-
+        .sheet(isPresented:$confirmClean){
+            VStack(alignment:.leading,spacing:12){
+                Text("Potwierdzenie porządkowania folderu").font(.title2.bold())
+                Text(m.roots.first ?? "").textSelection(.enabled)
+                Text("Do przeniesienia: \(m.removeCount) plików • \(ByteCountFormatter.string(fromByteCount:m.removeBytes,countStyle:.file))")
+                Text("Najpierw wszystkie wskazane kopie trafią do kwarantanny. Jeśli weryfikacja się nie powiedzie, nie nastąpi dalsze usuwanie.")
+                Text("Tryb: "+m.removalMethod.rawValue).font(.headline)
+                if m.removalMethod == .permanent{
+                    Text("Operacja nieodwracalna. Wpisz USUŃ, aby potwierdzić.").foregroundStyle(.red)
+                    TextField("USUŃ",text:$permanentText)
+                }
+                if m.removalMethod == .trash{
+                    Text("W razie braku obsługi Kosza kopie pozostaną w kwarantannie. Przywrócenie z Kosza odtwarza folder operacji; następnie użyj Cofnij kwarantannę.").font(.caption)
+                }
+                HStack{
+                    Button("Anuluj"){confirmClean=false}
+                    Spacer()
+                    Button("Potwierdź"){confirmClean=false;m.runCleanup()}.tint(.red)
+                        .disabled(m.removalMethod == .permanent && permanentText != "USUŃ")
+                }
+            }.padding(24).frame(width:520)
+        }
+        .confirmationDialog("Przywrócić ostatnią kwarantannę w wybranym folderze?",isPresented:$confirmUndo){
+            Button("Przywróć"){m.runUndo()}
+            Button("Anuluj",role:.cancel){}
+        }message:{Text("Istniejące pliki nie zostaną nadpisane.")}
     }
 }
 @main @MainActor struct LibraryApp: App {

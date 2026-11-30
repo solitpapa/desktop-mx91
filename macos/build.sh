@@ -40,7 +40,7 @@ mac="$app/Contents/MacOS"
 mkdir -p "$mac" "$app/Contents/Resources"
 cp "$verifier" "$mac/flac-verifier"
 CGO_ENABLED=0 GOOS=darwin GOARCH=arm64 go build -trimpath -buildvcs=false -o "$mac/flac-engine" .
-xcrun swiftc -swift-version 5 -parse-as-library -target arm64-apple-macos14.0 -O macos/LibraryApp.swift macos/SpectrogramView.swift macos/ArtworkView.swift -o "$mac/FLAC Library Manager"
+xcrun swiftc -swift-version 5 -parse-as-library -target arm64-apple-macos14.0 -O macos/LibraryApp.swift macos/SpectrogramView.swift macos/ArtworkView.swift macos/CleanupView.swift -o "$mac/FLAC Library Manager"
 cat > "$app/Contents/Info.plist" <<'PLIST'
 <?xml version="1.0" encoding="UTF-8"?>
 <!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
@@ -50,12 +50,22 @@ cat > "$app/Contents/Info.plist" <<'PLIST'
 <key>CFBundleIdentifier</key><string>local.desktop.mx91.flaclibrary</string>
 <key>CFBundleExecutable</key><string>FLAC Library Manager</string>
 <key>CFBundlePackageType</key><string>APPL</string>
-<key>CFBundleShortVersionString</key><string>0.8.0</string>
-<key>CFBundleVersion</key><string>8</string>
+<key>CFBundleIconFile</key><string>AppIcon</string>
+<key>CFBundleShortVersionString</key><string>0.9.0</string>
+<key>CFBundleVersion</key><string>9</string>
 <key>LSMinimumSystemVersion</key><string>14.0</string>
 <key>NSHighResolutionCapable</key><true/>
 </dict></plist>
 PLIST
+mkdir -p "$work/AppIcon.iconset"
+python3 macos/make_icon.py "$work/icon.png"
+for size in 16 32 128 256 512; do
+ sips -z "$size" "$size" "$work/icon.png" --out "$work/AppIcon.iconset/icon_${size}x${size}.png" >/dev/null
+ doubled=$((size*2))
+ sips -z "$doubled" "$doubled" "$work/icon.png" --out "$work/AppIcon.iconset/icon_${size}x${size}@2x.png" >/dev/null
+done
+iconutil -c icns "$work/AppIcon.iconset" -o "$app/Contents/Resources/AppIcon.icns"
+test -s "$app/Contents/Resources/AppIcon.icns"
 plutil -lint "$app/Contents/Info.plist"
 for bin in "$mac/flac-verifier" "$mac/flac-engine" "$mac/FLAC Library Manager"; do
  test "$(lipo -archs "$bin")" = arm64
@@ -102,10 +112,10 @@ assert h(b[0]) in {h(f) for f in a}
 print("Copied FLAC is byte-identical to source.")
 PY
 # Always provide a verified macOS ZIP; image creation may fail on hosted runners.
-ditto -c -k --sequesterRsrc --keepParent "$app" dist/FLAC-Library-Manager-R8-arm64-TEST.zip
-unzip -tq dist/FLAC-Library-Manager-R8-arm64-TEST.zip
+ditto -c -k --sequesterRsrc --keepParent "$app" dist/FLAC-Library-Manager-R9-arm64-TEST.zip
+unzip -tq dist/FLAC-Library-Manager-R9-arm64-TEST.zip
 mkdir -p "$work/extracted" "$work/master2"
-ditto -x -k dist/FLAC-Library-Manager-R8-arm64-TEST.zip "$work/extracted"
+ditto -x -k dist/FLAC-Library-Manager-R9-arm64-TEST.zip "$work/extracted"
 unpacked="$work/extracted/FLAC Library Manager.app"
 test -d "$unpacked"
 codesign --verify --deep --strict --verbose=2 "$unpacked" 2>&1 | tee dist/archive-audit.txt
@@ -120,4 +130,4 @@ h=lambda f:hashlib.sha256(f.read_bytes()).digest()
 assert h(b[0]) in {h(f) for f in a}
 print("Verified archive extraction and byte-identical copy.")
 PY
-(cd dist && shasum -a 256 FLAC-Library-Manager-R8-arm64-TEST.zip > SHA256SUMS.txt)
+(cd dist && shasum -a 256 FLAC-Library-Manager-R9-arm64-TEST.zip > SHA256SUMS.txt)

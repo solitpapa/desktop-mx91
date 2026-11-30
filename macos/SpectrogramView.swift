@@ -14,6 +14,7 @@ struct SpectrumRequest: Identifiable {
     let initial:String?
     let chosen:Set<String>
     let showArt:Bool
+    var cleaning:Bool=false
     var single:Bool {initial != nil}
 }
 enum ComparisonTab:String,CaseIterable,Identifiable {
@@ -121,7 +122,7 @@ func initialSpectrumPaths(_ request:SpectrumRequest)->[String]{
             Divider()
             if !selectionFailure.isEmpty{Text(selectionFailure).foregroundStyle(.red).font(.caption)}
             HStack{
-                Picker("Wybierz do MASTER",selection:$selected){
+                Picker(request.cleaning ? "Zachowaj plik" : "Wybierz do MASTER",selection:$selected){
                     Text("Nie wybrano").tag("")
                     ForEach(displayed){t in Text(t.path==left ? "Plik A" : "Plik B").tag(t.path)}
                 }.pickerStyle(.radioGroup)
