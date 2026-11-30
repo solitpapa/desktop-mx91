@@ -10,6 +10,10 @@ struct Track: Codable, Identifiable, Sendable {
     let tags: [String: [String]], cover: Bool, coverWidth: UInt32, coverHeight: UInt32, lyrics: Bool, integrity: String
     var title: String { tags["TITLE"]?.first ?? URL(fileURLWithPath:path).lastPathComponent }
     var artist: String { tags["ARTIST"]?.joined(separator:", ") ?? "" }
+    var metadataScore: Int {
+        let keys = ["TITLE","ARTIST","ALBUM","DATE","GENRE","ISRC","TRACKNUMBER"]
+        return keys.filter{ !(tags[$0]?.first ?? "").isEmpty }.count + (lyrics ? 2 : 0) + (cover ? 2 : 0)
+    }
     var duration: String { String(format:"%d:%02d",Int(seconds)/60,Int(seconds)%60) }
 }
 struct Group: Codable, Identifiable, Sendable {
@@ -38,6 +42,35 @@ func engine<T: Decodable & Sendable>(_ action: String, _ job: Job, as type: T.Ty
     guard process.terminationStatus==0 else { throw EngineError(message:"Silnik zakończył pracę błędem \(process.terminationStatus)") }
     return try JSONDecoder().decode(type,from:Data(contentsOf:output))
 }
+enum CopyPhase: String { case idle, running, pauseRequested, paused, cancelRequested }
+struct CopyGate {
+    private(set) var phase: CopyPhase = .idle
+    mutating func start() { phase = .running }
+    mutating func pause() { if phase == .running { phase = .pauseRequested } }
+    mutating func resume() { if phase == .paused || phase == .pauseRequested { phase = .running } }
+    mutating func cancel() { if phase != .idle { phase = .cancelRequested } }
+    mutating func boundary() -> Bool {
+        if phase == .pauseRequested { phase = .paused }
+        return phase == .running
+    }
+    mutating func finish() { phase = .idle }
+}
+func verifyCopyGate() throws {
+    var g = CopyGate()
+    func require(_ value: Bool) throws { if !value { throw EngineError(message:"Copy control regression") } }
+    try require(!g.boundary())
+    g.start(); try require(g.boundary())
+    g.pause(); try require(g.phase == .pauseRequested)
+    try require(!g.boundary()); try require(g.phase == .paused)
+    g.resume(); try require(g.boundary())
+    g.pause(); g.resume(); try require(g.boundary())
+    g.pause(); _ = g.boundary(); g.cancel()
+    try require(!g.boundary()); try require(g.phase == .cancelRequested)
+    g.resume(); try require(!g.boundary())
+    g.finish(); try require(g.phase == .idle)
+    g.start(); g.cancel(); try require(!g.boundary()); g.finish()
+    print("Copy pause/resume/cancel state regression PASS")
+}
 @MainActor final class Model: ObservableObject {
     @Published var roots:[String]=[]
     @Published var destination=""
@@ -48,6 +81,26 @@ func engine<T: Decodable & Sendable>(_ action: String, _ job: Job, as type: T.Ty
     @Published var filter=""
     @Published var selectedGroup:String?
     @Published var reviewsOnly=false
+    @Published var copyGate = CopyGate()
+    @Published var copyTotal=0
+    @Published var copyDone=0
+    @Published var copyVerified=0
+    @Published var copyErrors=0
+    @Published var copyCurrent=""
+    var copying: Bool { copyGate.phase != .idle }
+    func pauseOrResume() {
+        if copyGate.phase == .running { copyGate.pause() } else { copyGate.resume() }
+    }
+    func cancelCopy() { copyGate.cancel() }
+    var copyPhaseLabel: String {
+        switch copyGate.phase {
+        case .idle: return "Operacja zakończona"
+        case .running: return "Kopiowanie i weryfikacja"
+        case .pauseRequested: return "Wstrzymywanie po bieżącym pliku…"
+        case .paused: return "Wstrzymano"
+        case .cancelRequested: return "Anulowanie po bieżącym pliku…"
+        }
+    }
     func folders(destinationOnly:Bool){
         let panel=NSOpenPanel();panel.canChooseDirectories=true;panel.canChooseFiles=false;panel.allowsMultipleSelection = !destinationOnly
         if panel.runModal() == .OK {
@@ -57,6 +110,7 @@ func engine<T: Decodable & Sendable>(_ action: String, _ job: Job, as type: T.Ty
     }
     func scan(){
         let j=Job(roots:roots,destination:destination,tracks:[])
+        copyTotal=0;copyDone=0;copyVerified=0;copyErrors=0;copyCurrent=""
         busy=true;status="Skanowanie i dekodowanie kontrolne…";report=nil;selection=[];selectedGroup=nil
         Task {
             do {
@@ -68,15 +122,31 @@ func engine<T: Decodable & Sendable>(_ action: String, _ job: Job, as type: T.Ty
         }
     }
     func copy(){
+        guard !busy else {return}
         let ts=report?.groups.flatMap{$0.tracks}.filter{selection.contains($0.path)} ?? []
-        let j=Job(roots:roots,destination:destination,tracks:ts)
-        busy=true;status="Kopiowanie bez zmian danych audio…"
+        guard !ts.isEmpty,!destination.isEmpty else {return}
+        let sourceRoots=roots, target=destination
+        copyTotal=ts.count;copyDone=0;copyVerified=0;copyErrors=0;copyCurrent=""
+        copyGate.start();busy=true;status="Kopiowanie bez zmian danych audio…"
         Task {
-            do {
-                let failures=try await Task.detached(priority:.utility){try engine("copy",j,as:[String].self)}.value
-                status=failures.isEmpty ? "Kopiowanie zakończone. Zweryfikowane pliki w MASTER: \(ts.count) (łącznie z identycznymi już obecnymi)." : "Kopiowanie nie w pełni zakończone:\n"+failures.joined(separator:"\n")
-            }catch{status=error.localizedDescription}
-            busy=false
+            var failures:[String]=[]
+            for t in ts {
+                while !copyGate.boundary() && copyGate.phase != .cancelRequested {
+                    try? await Task.sleep(nanoseconds:150_000_000)
+                }
+                if copyGate.phase == .cancelRequested {break}
+                copyCurrent=t.artist+" – "+t.title
+                let j=Job(roots:sourceRoots,destination:target,tracks:[t])
+                do {
+                    let errors=try await Task.detached(priority:.utility){try engine("copy",j,as:[String].self)}.value
+                    if errors.isEmpty {copyVerified+=1} else {copyErrors+=1;failures.append(contentsOf:errors)}
+                } catch {copyErrors+=1;failures.append(t.path+": "+error.localizedDescription)}
+                copyDone+=1;copyCurrent=""
+            }
+            let cancelled=copyDone<copyTotal && copyGate.phase == .cancelRequested
+            copyGate.finish();busy=false
+            status=(cancelled ? "Anulowano. " : "Zakończono. ")+"Sprawdzono \(copyDone)/\(copyTotal); poprawne (w tym już obecne): \(copyVerified); błędy: \(copyErrors). Źródła bez zmian."
+            if !failures.isEmpty {status+="\n"+failures.joined(separator:"\n")}
         }
     }
     var groups:[Group]{(report?.groups ?? []).filter{g in (!reviewsOnly || g.kind=="review") && (filter.isEmpty || g.tracks.contains{($0.artist+" "+$0.title+" "+$0.path).localizedCaseInsensitiveContains(filter)})}}
@@ -89,7 +159,7 @@ func engine<T: Decodable & Sendable>(_ action: String, _ job: Job, as type: T.Ty
     @StateObject var m=Model(); @State private var confirm=false
     var body: some View {
         VStack(alignment:.leading,spacing:12){
-            HStack {Text("FLAC Library Manager").font(.title2.bold());Spacer();Text("R1 • TEST • Copy only").foregroundStyle(.secondary)}
+            HStack {Text("FLAC Library Manager").font(.title2.bold());Spacer();Text("R2 • TEST • Copy only").foregroundStyle(.secondary)}
             HStack(alignment:.top){
                 VStack(alignment:.leading){
                     Text("Źródła (tylko odczyt)").font(.headline)
@@ -127,11 +197,23 @@ func engine<T: Decodable & Sendable>(_ action: String, _ job: Job, as type: T.Ty
                                     Toggle(isOn:Binding(get:{m.selection.contains(t.path)},set:{m.select(t,in:g,value:$0)})){
                                         Text(t.artist+" – "+t.title).font(.headline)
                                     }.disabled(t.integrity != "verified" || m.busy)
+                                    if g.recommended == t.path {
+                                        Text("Rekomendowana kopia • \(g.kind == "exact" ? "identyczne PCM, ranking metadanych i okładki" : "brak dopasowania w R2")").font(.caption).foregroundStyle(.green)
+                                    }
+                                    Text("Punktacja metadanych: \(t.metadataScore)/11").font(.caption).foregroundStyle(.secondary)
                                     Text(t.path).font(.caption).textSelection(.enabled)
                                     Text("\(t.duration) • \(t.bits) bit / \(t.rate) Hz • \(t.channels) ch • \(Int(t.bitrate)) kb/s • PCM \(t.pcmRate) kb/s")
                                     Text("\(ByteCountFormatter.string(fromByteCount:t.size,countStyle:.file)) • okładka: \(t.cover ? "\(t.coverWidth)×\(t.coverHeight) (deklarowane)" : "brak") • lyrics: \(t.lyrics ? "tak" : "nie") • \(t.integrity)")
                                     Text(t.md5.allSatisfy{$0 == "0"} ? "MD5: brak w pliku (dekodowanie + SHA-256 PCM)" : "MD5: zapisane w STREAMINFO").font(.caption).foregroundStyle(.secondary)
-                                    DisclosureGroup("Tagi"){ForEach(t.tags.keys.sorted(),id:\.self){k in Text(k+": "+(t.tags[k] ?? []).joined(separator:"; ")).font(.caption).textSelection(.enabled)}}
+                                    DisclosureGroup("Tagi") {
+                                        VStack(alignment:.leading,spacing:4) {
+                                            ForEach(t.tags.keys.sorted(),id:\.self){k in
+                                                Text(k+": "+(t.tags[k] ?? []).joined(separator:"; "))
+                                                    .font(.caption).multilineTextAlignment(.leading)
+                                                    .frame(maxWidth:.infinity,alignment:.leading).textSelection(.enabled)
+                                            }
+                                        }.frame(maxWidth:.infinity,alignment:.leading)
+                                    }
                                     Divider()
                                 }
                             }
@@ -139,12 +221,29 @@ func engine<T: Decodable & Sendable>(_ action: String, _ job: Job, as type: T.Ty
                     }else{Text("Wybierz grupę nagrań").foregroundStyle(.secondary).padding()}
                 }.frame(minWidth:480)
             }
-            if m.busy {ProgressView().controlSize(.small)}
+            if m.copyTotal > 0 {
+                VStack(alignment:.leading,spacing:5) {
+                    HStack {
+                        Text(m.copyPhaseLabel).font(.headline)
+                        Spacer()
+                        Text("\(m.copyDone)/\(m.copyTotal) • \(Int(Double(m.copyDone)/Double(m.copyTotal)*100))%").monospacedDigit()
+                        if m.copying {
+                            Button(m.copyGate.phase == .running ? "Wstrzymaj" : "Wznów"){m.pauseOrResume()}
+                                .disabled(m.copyGate.phase == .cancelRequested)
+                            Button("Anuluj",role:.cancel){m.cancelCopy()}
+                                .disabled(m.copyGate.phase == .cancelRequested)
+                        }
+                    }
+                    ProgressView(value:Double(m.copyDone),total:Double(m.copyTotal))
+                    if !m.copyCurrent.isEmpty { Text(m.copyCurrent).font(.caption).lineLimit(1) }
+                    Text("Poprawne: \(m.copyVerified) • błędy: \(m.copyErrors) • pauza i anulowanie po bieżącym pliku").font(.caption).foregroundStyle(.secondary)
+                }.padding(8)
+            } else if m.busy {ProgressView().controlSize(.small)}
             ScrollView {
                 Text(m.status).font(.caption).textSelection(.enabled)
                 if let r=m.report,!r.errors.isEmpty{DisclosureGroup("Błędy skanowania"){ForEach(Array(r.errors.enumerated()),id:\.offset){_,e in Text(e).font(.caption)}}}
             }.frame(maxHeight:90)
-            Text("R1: dopasowanie PCM/tagi/ISRC. Różne nagrania wymagają decyzji ręcznej. Brak oceny autentycznego Hi-Res.").font(.caption).foregroundStyle(.secondary)
+            Text("R2: dopasowanie PCM/tagi/ISRC. Różne nagrania wymagają decyzji ręcznej. Brak oceny autentycznego Hi-Res.").font(.caption).foregroundStyle(.secondary)
         }.padding(16).frame(minWidth:900,minHeight:580).confirmationDialog("Kopiować wybrane pliki? Źródła pozostaną nienaruszone.",isPresented:$confirm){Button("Kopiuj"){m.copy()};Button("Anuluj",role:.cancel){}}
     }
 }
@@ -153,6 +252,7 @@ func engine<T: Decodable & Sendable>(_ action: String, _ job: Job, as type: T.Ty
         let args=ProcessInfo.processInfo.arguments
         if args.count==4 && args[1]=="--smoke-test" {
             do {
+                try verifyCopyGate()
                 let r=try engine("scan",Job(roots:[args[2]],destination:args[3],tracks:[]),as:Report.self)
                 guard r.count==2,r.errors.isEmpty,r.groups.count==1,r.groups[0].kind=="exact",let chosen=r.groups[0].tracks.first(where:{$0.path==r.groups[0].recommended}) else {throw EngineError(message:"Smoke scan failed")}
                 let failures=try engine("copy",Job(roots:[args[2]],destination:args[3],tracks:[chosen]),as:[String].self)

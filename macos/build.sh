@@ -50,8 +50,8 @@ cat > "$app/Contents/Info.plist" <<'PLIST'
 <key>CFBundleIdentifier</key><string>local.desktop.mx91.flaclibrary</string>
 <key>CFBundleExecutable</key><string>FLAC Library Manager</string>
 <key>CFBundlePackageType</key><string>APPL</string>
-<key>CFBundleShortVersionString</key><string>0.1.0</string>
-<key>CFBundleVersion</key><string>1</string>
+<key>CFBundleShortVersionString</key><string>0.2.0</string>
+<key>CFBundleVersion</key><string>2</string>
 <key>LSMinimumSystemVersion</key><string>14.0</string>
 <key>NSHighResolutionCapable</key><true/>
 </dict></plist>
@@ -67,6 +67,10 @@ for bin in "$mac/flac-verifier" "$mac/flac-engine" "$mac/FLAC Library Manager"; 
  done
  xcrun vtool -show-build "$bin" | awk '/minos/{print $2}' | python3 -c 'import sys; v=sys.stdin.read().split(); assert v and all(tuple(map(int,x.split("."))) <= (14,0,0) for x in v),v'
 done
+# Keep decoder license and corresponding source inside the single .app bundle.
+mkdir -p "$app/Contents/Resources/ThirdParty"
+cp "$work/flac-1.5.0.tar.xz" "$app/Contents/Resources/ThirdParty/"
+cp "$work/flac-1.5.0"/COPYING* "$app/Contents/Resources/ThirdParty/"
 # Ad-hoc signing is not Developer ID or notarization. Never disable Gatekeeper.
 codesign --force --sign - "$mac/flac-verifier"
 codesign --force --sign - "$mac/flac-engine"
@@ -99,11 +103,12 @@ cp "$work/flac-1.5.0.tar.xz" "$work/package/"
 cp "$work/flac-1.5.0"/COPYING* "$work/package/"
 cp dist/*.txt "$work/package/"
 # Always provide a verified macOS ZIP; image creation may fail on hosted runners.
-ditto -c -k --sequesterRsrc --keepParent "$work/package" dist/FLAC-Library-Manager-R1-arm64-TEST.zip
-unzip -tq dist/FLAC-Library-Manager-R1-arm64-TEST.zip
+ditto -c -k --sequesterRsrc --keepParent "$app" dist/FLAC-Library-Manager-R2-arm64-TEST.zip
+unzip -tq dist/FLAC-Library-Manager-R2-arm64-TEST.zip
 mkdir -p "$work/extracted" "$work/master2"
-ditto -x -k dist/FLAC-Library-Manager-R1-arm64-TEST.zip "$work/extracted"
-unpacked="$work/extracted/package/FLAC Library Manager.app"
+ditto -x -k dist/FLAC-Library-Manager-R2-arm64-TEST.zip "$work/extracted"
+unpacked="$work/extracted/FLAC Library Manager.app"
+test -d "$unpacked"
 codesign --verify --deep --strict --verbose=2 "$unpacked" 2>&1 | tee dist/archive-audit.txt
 "$unpacked/Contents/MacOS/FLAC Library Manager" --smoke-test "$work/synthetic" "$work/master2" | tee -a dist/archive-audit.txt
 python3 - "$work" <<'PY'
@@ -117,10 +122,10 @@ assert h(b[0]) in {h(f) for f in a}
 print("Verified archive extraction and byte-identical copy.")
 PY
 # Best-effort DMG; a failed disk-image operation cannot invalidate the checked ZIP.
-if hdiutil create -volname 'FLAC Library Manager R1 TEST' -srcfolder "$work/package" -fs HFS+ -format UDZO -ov dist/FLAC-Library-Manager-R1-arm64-TEST.dmg && hdiutil verify dist/FLAC-Library-Manager-R1-arm64-TEST.dmg; then
+if hdiutil create -volname 'FLAC Library Manager R2 TEST' -srcfolder "$work/package" -fs HFS+ -format UDZO -ov dist/FLAC-Library-Manager-R2-arm64-TEST.dmg && hdiutil verify dist/FLAC-Library-Manager-R2-arm64-TEST.dmg; then
  echo "DMG verified"
 else
- rm -f dist/FLAC-Library-Manager-R1-arm64-TEST.dmg
+ rm -f dist/FLAC-Library-Manager-R2-arm64-TEST.dmg
  echo "DMG unavailable; independently verified ZIP retained"
 fi
-(cd dist && shasum -a 256 FLAC-Library-Manager-R1-arm64-TEST.* > SHA256SUMS.txt)
+(cd dist && shasum -a 256 FLAC-Library-Manager-R2-arm64-TEST.* > SHA256SUMS.txt)
