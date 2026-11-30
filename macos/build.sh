@@ -5,11 +5,17 @@ cd "$(dirname "$0")/.."
 export MACOSX_DEPLOYMENT_TARGET=14.0
 export GOTOOLCHAIN=local GOPROXY=off GOSUMDB=off CGO_ENABLED=1
 test "$(uname -m)" = arm64
-go version
 xcrun swiftc --version
 work="$(mktemp -d)"
 trap 'rm -rf "$work"' EXIT
 work="$(cd "$work" && pwd -P)"
+curl --fail --silent --show-error --location --proto '=https' --proto-redir '=https' --max-time 180 https://go.dev/dl/go1.27.4.darwin-arm64.tar.gz -o "$work/go.tar.gz"
+printf '%s  %s\n' 91a44a2b8a716600ad94a4f143e156116620db8828086a6e3602291be9bd0bb4 "$work/go.tar.gz" | shasum -a 256 -c -
+tar -xzf "$work/go.tar.gz" -C "$work"
+export PATH="$work/go/bin:$PATH"
+go version
+test "$(go env GOVERSION)" = go1.27.4
+
 curl --fail --silent --show-error --location --proto '=https' --proto-redir '=https' --max-time 120 \
  https://downloads.xiph.org/releases/flac/flac-1.5.0.tar.xz -o "$work/flac-1.5.0.tar.xz"
 printf '%s  %s\n' f2c1c76592a82ffff8413ba3c4a1299b6c7ab06c734dee03fd88630485c2b920 "$work/flac-1.5.0.tar.xz" | shasum -a 256 -c -
