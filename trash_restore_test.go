@@ -6,7 +6,7 @@ func TestRestoreFromTrashR9(t *testing.T){
  g:=scan([]string{root},decoder(t)).Groups[0];a,b:=g.Tracks[0],g.Tracks[1]
  before,_:=os.ReadFile(b.Path)
  j:=Job{Roots:[]string{root},Cleanup:[]CleanupPlan{{Keep:[]Track{a},Remove:[]Track{b}}}}
- x:=stageCleanup(j,decoder(t),nil);if len(x.Errors)!=0||x.Done!=1{t.Fatal(x)}
+ x:=stageCleanupVersion(j,decoder(t),nil,1);if len(x.Errors)!=0||x.Done!=1{t.Fatal(x)}
  // Simulates macOS moving the R9 directory to Trash, including renaming.
  source:=filepath.Join(trash,filepath.Base(x.Batch)+" renamed")
  if e:=os.Rename(x.Batch,source);e!=nil{t.Fatal(e)}

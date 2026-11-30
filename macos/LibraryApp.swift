@@ -45,11 +45,12 @@ extension Group {
         return .duplicates
     }
 }
-struct Report: Codable, Sendable { let groups: [Group], errors: [String], count: Int, ignoredAppleDouble: Int }
+struct Report: Codable, Sendable { let groups: [Group], errors: [String], count: Int, ignoredAppleDouble: Int; var cacheHits:Int?=nil }
 struct Job: Codable, Sendable {
     let roots: [String], destination: String, tracks: [Track]
     var cleanup:[CleanupPlan]?=nil
     var batch:String?=nil
+    var workers:Int?=nil
 }
 struct EngineError: LocalizedError { let message: String; var errorDescription: String? { message } }
 struct ScanProgress: Codable, Sendable {
@@ -173,6 +174,7 @@ func verifyCopyGate() throws {
     private var scanID:UUID?
     private var scanCancellation:ScanCancellation?
     @Published var scanning=false
+    @Published var scanWorkers=0
     @Published var cancellingScan=false
     @Published var scanCancelled=false
     @Published var needsRescan=false
@@ -206,12 +208,19 @@ func verifyCopyGate() throws {
             else {if mode == .clean {roots=[]};for u in panel.urls where !roots.contains(u.path){roots.append(u.path)};invalidateReport()}
         }
     }
-    func scan(){
+    func scan(force:Bool=false){
         guard !busy else{return}
         let id=UUID();scanID=id
         let cancellation=ScanCancellation();scanCancellation=cancellation;scanning=true;cancellingScan=false;scanCancelled=false
         scanProgress=ScanProgress(phase:"discover",done:0,total:0,current:"")
-        let j=Job(roots:roots,destination:destination,tracks:[])
+        let previous=force ? [] : (report?.groups.flatMap{$0.tracks} ?? [])
+        // Internal Apple Silicon storage is SSD; unknown/external defaults
+        // to serial to avoid random seeks on spinning disks.
+        let internalOnly = !roots.isEmpty && roots.allSatisfy{path in
+            (try? URL(fileURLWithPath:path).resourceValues(forKeys:[.volumeIsInternalKey]).volumeIsInternal) == true
+        }
+        let j=Job(roots:roots,destination:destination,tracks:previous,workers:scanWorkers==0 ? (internalOnly ? 2 : 1) : scanWorkers)
+        let started=Date()
         copyTotal=0;copyDone=0;copyVerified=0;copyErrors=0;copyCurrent=""
         busy=true;status="Skanowanie i dekodowanie kontrolne…";cleanupProgress=nil
         let action=mode == .clean ? "scan-clean" : "scan"
@@ -228,7 +237,7 @@ func verifyCopyGate() throws {
                 needsRescan=false
                 scanProgress=ScanProgress(phase:"complete",done:r.count,total:r.count,current:"",files:r.count,groups:r.groups.count,errors:r.errors.count)
                 report=r;initializeSelections(r);selectedGroup=r.groups.first(where:{category($0) == .review})?.id ?? r.groups.first?.id
-                status="Przeskanowano \(r.count) plików; grupy: \(r.groups.count); błędy: \(r.errors.count); ręczna kontrola: \(r.groups.filter{$0.kind == "review"}.count). Pominięte techniczne AppleDouble: \(r.ignoredAppleDouble)."
+                status="Przeskanowano \(r.count) plików; grupy: \(r.groups.count); błędy: \(r.errors.count); ręczna kontrola: \(r.groups.filter{$0.kind == "review"}.count). Pominięte techniczne AppleDouble: \(r.ignoredAppleDouble). Cache: \(r.cacheHits ?? 0). Czas: \(String(format:"%.1f",Date().timeIntervalSince(started))) s."
             } catch {
                 if cancellation.isCancelled{
                     scanCancelled=true
@@ -298,6 +307,7 @@ func verifyCopyGate() throws {
     @State private var confirmUndo=false
     @State private var confirmTrashUndo=false
     @State private var permanentText=""
+    @State private var showStatusDetails=false
     @StateObject private var comparison=ComparisonWindow()
     private var showArtworks:Bool {m.showArtworks}
     func openComparison(_ group:Group,initial:String?){
@@ -359,7 +369,7 @@ func verifyCopyGate() throws {
                     Text("Biblioteka audio • bez zmian danych PCM").font(.caption).foregroundStyle(.secondary)
                 }
                 Spacer()
-                Text("R11 • TEST").font(.caption.monospaced()).foregroundStyle(.secondary)
+                Text("R12 • TEST").font(.caption.monospaced()).foregroundStyle(.secondary)
             }
             Picker("Tryb pracy",selection:Binding(get:{m.mode},set:{m.changeMode($0)})){
                 Text("Kopiowanie do MASTER").tag(WorkMode.copy)
@@ -395,11 +405,12 @@ func verifyCopyGate() throws {
                         }.disabled(m.roots.count != 1)
                     }.frame(maxWidth:.infinity,alignment:.leading).panelStyle()
                 }
-            }.frame(height:160).disabled(m.busy)
-            if let p=m.scanProgress {scanBanner(p)}
+            }.frame(height:m.mode == .copy ? CGFloat(76 + min(3,max(1,m.roots.count))*20) : 142).disabled(m.busy)
+            if let p=m.scanProgress,m.scanning {scanBanner(p)}
             if m.needsRescan{Label("Wynik zapisany w sesji. Zawartość źródeł mogła się zmienić — przeskanuj ponownie przed operacją.",systemImage:"exclamationmark.triangle.fill").font(.caption).foregroundStyle(.orange)}
             HStack {
                 Button{m.scan()}label:{Label("Skanuj",systemImage:"magnifyingglass")}.buttonStyle(.borderedProminent).disabled(m.busy || m.roots.isEmpty)
+                Menu{Button("Pełny skan bez cache"){m.scan(force:true)};Picker("Równoległe dekodowanie",selection:$m.scanWorkers){Text("Automatycznie").tag(0);Text("1 – HDD").tag(1);Text("2").tag(2);Text("4 – szybki SSD").tag(4)}}label:{Image(systemName:"gearshape")}.menuStyle(.borderlessButton).fixedSize().disabled(m.busy || m.roots.isEmpty).help("Ustawienia skanowania")
                 HStack{Image(systemName:"magnifyingglass").foregroundStyle(.secondary);TextField("Filtruj nagrania",text:$m.filter).textFieldStyle(.plain)}.padding(7).background(.quaternary,in:RoundedRectangle(cornerRadius:7))
                 Toggle("Do weryfikacji",isOn:$m.reviewsOnly)
                 Toggle("Artworki",isOn:$m.showArtworks)
@@ -502,7 +513,7 @@ func verifyCopyGate() throws {
                                         }
                                     }.disabled(t.integrity != "verified" || m.busy || (m.mode == .clean && !m.cleanEligible(g)))
                                     if g.recommended == t.path {
-                                        Text("Rekomendowana kopia • \(g.kind == "exact" ? "identyczne PCM, ranking metadanych i okładki" : g.kind == "quality" ? "porównanie próbek i głębi bitowej" : g.kind == "full" ? "potwierdzony fragment PCM" : "brak dopasowania w R11")").font(.caption).foregroundStyle(.green)
+                                        Text("Rekomendowana kopia • \(g.kind == "exact" ? "identyczne PCM, ranking metadanych i okładki" : g.kind == "quality" ? "porównanie próbek i głębi bitowej" : g.kind == "full" ? "potwierdzony fragment PCM" : "brak dopasowania w R12")").font(.caption).foregroundStyle(.green)
                                     }
                                     Text("Punktacja metadanych: \(t.metadataScore)/11").font(.caption).foregroundStyle(.secondary)
                                     HStack(alignment:.top,spacing:10){
@@ -529,8 +540,8 @@ func verifyCopyGate() throws {
                             }
                         }.padding()
                     }else{VStack(spacing:8){Image(systemName:"music.note.list").font(.system(size:36)).foregroundStyle(.secondary);Text(m.scanning ? "Analiza w toku…" : "Wybierz grupę nagrań").font(.headline);Text("Szczegóły pojawią się w tym panelu.").font(.caption).foregroundStyle(.secondary)}.frame(maxWidth:.infinity,minHeight:180)}
-                }.frame(minWidth:440).panelStyle()
-            }.disabled(m.scanning)
+                }.id(m.selectedGroup).frame(minWidth:440).panelStyle()
+            }.frame(maxHeight:.infinity).layoutPriority(1).disabled(m.scanning)
             if let p=m.cleanupProgress {
                 VStack(alignment:.leading,spacing:4){
                     Text(p.phase=="compare" ? "Weryfikacja planu usuwania" : "Przenoszenie do kwarantanny").font(.headline)
@@ -555,11 +566,22 @@ func verifyCopyGate() throws {
                     Text("Poprawne: \(m.copyVerified) • błędy: \(m.copyErrors) • pauza i anulowanie po bieżącym pliku").font(.caption).foregroundStyle(.secondary)
                 }.padding(8)
             } else if m.busy && !m.scanning {ProgressView().progressViewStyle(.linear)}
-            ScrollView {
-                Text(m.status).font(.caption).textSelection(.enabled)
-                if let r=m.report,!r.errors.isEmpty{DisclosureGroup("Błędy skanowania"){ForEach(Array(r.errors.enumerated()),id:\.offset){_,e in Text(e).font(.caption)}}}
-            }.frame(maxHeight:90)
-            Text("R11: PCM, tagi, ISRC, porównanie głębi bitowej i dokładnych fragmentów brzegowych. Pozostałe przypadki: decyzja ręczna.").font(.caption).foregroundStyle(.secondary)
+            HStack(spacing:8){
+                Image(systemName:m.scanCancelled ? "stop.circle" : m.report == nil ? "info.circle" : "checkmark.circle")
+                    .foregroundStyle(m.scanCancelled ? Color.orange : Color.secondary)
+                Text(m.status).font(.caption).lineLimit(1).truncationMode(.tail).textSelection(.enabled)
+                Spacer(minLength:4)
+                Button{showStatusDetails.toggle()}label:{Label("Raport",systemImage:"info.circle")}.buttonStyle(.borderless)
+                    .popover(isPresented:$showStatusDetails){
+                        ScrollView{
+                            VStack(alignment:.leading,spacing:10){
+                                Text("Raport operacji").font(.headline)
+                                Text(m.status).textSelection(.enabled)
+                                if let r=m.report,!r.errors.isEmpty{ForEach(Array(r.errors.enumerated()),id:\.offset){_,e in Text(e).font(.caption).textSelection(.enabled)}}
+                            }.frame(maxWidth:.infinity,alignment:.leading).padding(14)
+                        }.frame(width:520,height:240)
+                    }
+            }.frame(height:24)
         }.padding(16).background(Color(nsColor:.windowBackgroundColor)).frame(minWidth:980,minHeight:650).confirmationDialog("Kopiowanie do MASTER",isPresented:$confirm){
             if m.omittedGroups > 0 || (m.report?.errors.count ?? 0)>0 {
                 Button("Kopiuj mimo pominiętych grup lub błędów"){m.copy()}

@@ -17,6 +17,7 @@ import (
  "path/filepath"
  "sort"
  "strings"
+ "sync"
  "time"
  "unicode"
 )
@@ -63,6 +64,7 @@ type Report struct {
  Errors []string `json:"errors"`
  Count int `json:"count"`
  IgnoredAppleDouble int `json:"ignoredAppleDouble"`
+ CacheHits int `json:"cacheHits"`
 }
 type Job struct {
  Roots []string `json:"roots"`
@@ -70,6 +72,7 @@ type Job struct {
  Tracks []Track `json:"tracks"`
  Cleanup []CleanupPlan `json:"cleanup,omitempty"`
  Batch string `json:"batch,omitempty"`
+ Workers int `json:"workers,omitempty"`
 }
 func readN(r io.Reader,n int)([]byte,error){
  if n<0||n>metadataLimit{return nil,errors.New("invalid length")}
@@ -265,6 +268,32 @@ func appleDoubleSidecar(p string)bool{
 }
 func scanWithProgress(roots []string,decoder string,notify func(ScanProgress))Report{return scanMode(roots,decoder,notify,false)}
 func scanMode(roots []string,decoder string,notify func(ScanProgress),shallow bool)Report{
+ return scanCached(roots,decoder,notify,shallow,nil,1)
+}
+type scanOutcome struct{track Track;err error;hit bool}
+func scanOne(item scanItem,decoder string,cache map[string]Track)scanOutcome{
+ p,root:=item.path,item.root
+ t,e:=inspect(p,root);if e!=nil{return scanOutcome{err:e}}
+ hit:=false
+ // Never trust timestamps or size alone. Read and hash every compressed
+ // file, including its metadata. Reuse PCM only after identical full bytes.
+ if old,ok:=cache[t.FileSHA];ok&&decoder!=""&&old.Rate==t.Rate&&old.Bits==t.Bits&&old.Channels==t.Channels&&old.Samples==t.Samples&&old.AudioSHA==t.AudioSHA{
+  t.PCMSHA=old.PCMSHA;t.Integrity="verified";hit=true
+ }else if decoder!=""{
+  t.PCMSHA=decodeHash(t,decoder)
+  if t.PCMSHA!=""{t.Integrity="verified"}else{t.Integrity="failed"}
+ }
+ st,e:=os.Lstat(p);if e!=nil||!st.Mode().IsRegular()||st.Size()!=t.Size||st.ModTime().UnixNano()!=t.Modified{t.Integrity="failed";t.PCMSHA="";hit=false}
+ return scanOutcome{track:t,hit:hit}
+}
+func scanCached(roots []string,decoder string,notify func(ScanProgress),shallow bool,previous []Track,workers int)Report{
+ if workers<1{workers=1};if workers>4{workers=4}
+ cache:=map[string]Track{}
+ for _,t:=range previous{
+  if t.Integrity=="verified"&&len(t.FileSHA)==64&&len(t.AudioSHA)==64&&len(t.PCMSHA)==64{
+   if _,e:=hex.DecodeString(t.PCMSHA);e==nil{cache[t.FileSHA]=t}
+  }
+ }
  if notify==nil{notify=func(ScanProgress){}}
  r:=Report{Groups:[]Group{},Errors:[]string{}};ts:=[]Track{};seen:=map[string]bool{}
  items:=[]scanItem{}
@@ -285,18 +314,24 @@ func scanMode(roots []string,decoder string,notify func(ScanProgress),shallow bo
   });if e!=nil{r.Errors=append(r.Errors,e.Error())}
  }
  r.Count=len(items)
- for i,item:=range items{
+ // A bounded batch avoids unbounded goroutines and limits disk contention.
+ // The result order stays deterministic; only the main goroutine emits IPC.
+ for start:=0;start<len(items);start+=workers{
   if operationContext.Err()!=nil{return r}
-  p,root:=item.path,item.root
-  notify(ScanProgress{Phase:"verify",Done:i,Total:r.Count,Current:p,Files:r.Count,Errors:len(r.Errors)})
-  t,e:=inspect(p,root);if e!=nil{r.Errors=append(r.Errors,p+": "+e.Error());continue}
-  if decoder!=""{
-   t.PCMSHA=decodeHash(t,decoder)
-   if t.PCMSHA!=""{t.Integrity="verified"}else{t.Integrity="failed"}
+  end:=start+workers;if end>len(items){end=len(items)}
+  notify(ScanProgress{Phase:"verify",Done:start,Total:r.Count,Current:items[start].path,Files:r.Count,Errors:len(r.Errors)})
+  results:=make([]scanOutcome,end-start)
+  var wg sync.WaitGroup
+  for i:=start;i<end;i++{
+   wg.Add(1);go func(i int){defer wg.Done();if operationContext.Err()==nil{results[i-start]=scanOne(items[i],decoder,cache)}}(i)
   }
+  wg.Wait()
   if operationContext.Err()!=nil{return r}
-  st,e:=os.Lstat(p);if e!=nil||st.Size()!=t.Size||st.ModTime().UnixNano()!=t.Modified{t.Integrity="failed";t.PCMSHA=""}
-  ts=append(ts,t)
+  for i,v:=range results{
+   if v.err!=nil{r.Errors=append(r.Errors,items[start+i].path+": "+v.err.Error());continue}
+   if v.hit{r.CacheHits++}
+   ts=append(ts,v.track)
+  }
  }
  if operationContext.Err()!=nil{return r}
  notify(ScanProgress{Phase:"verify",Done:r.Count,Total:r.Count,Files:r.Count,Errors:len(r.Errors)})
@@ -351,7 +386,7 @@ func main(){
   ctx,stop:=signal.NotifyContext(context.Background(),os.Interrupt,syscall.SIGTERM);defer stop();operationContext=ctx
  }
  var j Job;if e:=json.NewDecoder(io.LimitReader(os.Stdin,256<<20)).Decode(&j);e!=nil{fmt.Fprintln(os.Stderr,e);os.Exit(2)}
- enc:=json.NewEncoder(os.Stdout);switch os.Args[1]{case "scan":e=enc.Encode(scanWithProgress(j.Roots,decoder,scanReporter(os.Stderr)));case "scan-clean":e=enc.Encode(scanMode(j.Roots,decoder,scanReporter(os.Stderr),true));case "clean-stage":e=enc.Encode(stageCleanup(j,decoder,scanReporter(os.Stderr)));case "clean-check":e=enc.Encode(checkCleanup(j,decoder,false));case "clean-permanent":e=enc.Encode(checkCleanup(j,decoder,true));case "clean-undo":e=enc.Encode(undoCleanup(j));case "clean-restore-trash":e=enc.Encode(recoverTrash(j));case "copy":e=enc.Encode(copyJob(j,decoder));case "spectrum":e=enc.Encode(analyzeSpectra(j,decoder));case "artwork":e=enc.Encode(readArtwork(j));default:e=errors.New("unknown action")}
+ enc:=json.NewEncoder(os.Stdout);switch os.Args[1]{case "scan":e=enc.Encode(scanCached(j.Roots,decoder,scanReporter(os.Stderr),false,j.Tracks,j.Workers));case "scan-clean":e=enc.Encode(scanCached(j.Roots,decoder,scanReporter(os.Stderr),true,j.Tracks,j.Workers));case "clean-stage":e=enc.Encode(stageCleanup(j,decoder,scanReporter(os.Stderr)));case "clean-check":e=enc.Encode(checkCleanup(j,decoder,false));case "clean-permanent":e=enc.Encode(checkCleanup(j,decoder,true));case "clean-undo":e=enc.Encode(undoCleanup(j));case "clean-restore-trash":e=enc.Encode(recoverTrash(j));case "copy":e=enc.Encode(copyJob(j,decoder));case "spectrum":e=enc.Encode(analyzeSpectra(j,decoder));case "artwork":e=enc.Encode(readArtwork(j));default:e=errors.New("unknown action")}
  if operationContext.Err()!=nil{os.Exit(130)}
  if e!=nil{fmt.Fprintln(os.Stderr,e);os.Exit(1)}
 }

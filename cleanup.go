@@ -105,17 +105,24 @@ func checkKeeper(root string,t Track,decoder string)error{
  return nil
 }
 func stageCleanup(j Job,decoder string,notify func(ScanProgress))CleanupResult{
+ return stageCleanupVersion(j,decoder,notify,2)
+}
+func stageCleanupVersion(j Job,decoder string,notify func(ScanProgress),version int)CleanupResult{
  r:=cleanResult();fail:=func(e error)CleanupResult{r.Errors=append(r.Errors,e.Error());return r}
  if notify==nil{notify=func(ScanProgress){}}
  root,e:=cleanRoot(j);if e!=nil{return fail(e)}
  if len(j.Cleanup)==0{return fail(errors.New("Brak grup do uporządkowania"))}
- all:=map[string]bool{};m:=CleanupManifest{Version:1,Root:root,Keep:[]Track{},Entries:[]CleanupEntry{}}
+ all:=map[string]bool{};m:=CleanupManifest{Version:version,Root:root,Keep:[]Track{},Entries:[]CleanupEntry{}}
  for _,p:=range j.Cleanup{
   for _,t:=range append(append([]Track{},p.Keep...),p.Remove...){
    if all[t.Path]{return fail(errors.New("Plik występuje w kilku planach"))};all[t.Path]=true
   }
   keepPaths:=[]string{};for _,k:=range p.Keep{keepPaths=append(keepPaths,k.Path);k.Tags=nil;m.Keep=append(m.Keep,k)}
-  for _,t:=range p.Remove{m.Entries=append(m.Entries,CleanupEntry{t.Path,fmt.Sprintf("%08d.flac",len(m.Entries)+1),t.FileSHA,keepPaths})}
+  for _,t:=range p.Remove{
+   stored:=filepath.Base(t.Path)
+   if version==1{stored=fmt.Sprintf("%08d.flac",len(m.Entries)+1)}
+   m.Entries=append(m.Entries,CleanupEntry{t.Path,stored,t.FileSHA,keepPaths})
+  }
  }
  r.Total=len(m.Entries)
  for i,p:=range j.Cleanup{
@@ -165,11 +172,12 @@ func readCleanupReport(p string)([]byte,error){
 func parseCleanupReport(root string,data []byte)(CleanupManifest,error){
  var m CleanupManifest
  if e:=json.Unmarshal(data,&m);e!=nil{return m,e}
- if m.Version!=1||m.Root!=root||len(m.Keep)==0||len(m.Entries)==0{return m,errors.New("Niepoprawny raport")}
- seen:=map[string]bool{}
+ if (m.Version!=1&&m.Version!=2)||m.Root!=root||len(m.Keep)==0||len(m.Entries)==0{return m,errors.New("Niepoprawny raport")}
+ seen:=map[string]bool{};storedSeen:=map[string]bool{}
  for i,v:=range m.Entries{
-  if filepath.Dir(v.Source)!=root||!strings.EqualFold(filepath.Ext(v.Source),".flac")||v.Stored!=fmt.Sprintf("%08d.flac",i+1)||len(v.SHA)!=64||seen[v.Source]{return m,errors.New("Niepoprawny wpis raportu")}
-  seen[v.Source]=true
+  expected:=filepath.Base(v.Source);if m.Version==1{expected=fmt.Sprintf("%08d.flac",i+1)}
+  if filepath.Dir(v.Source)!=root||!strings.EqualFold(filepath.Ext(v.Source),".flac")||v.Stored!=expected||storedSeen[v.Stored]||len(v.SHA)!=64||seen[v.Source]{return m,errors.New("Niepoprawny wpis raportu")}
+  seen[v.Source]=true;storedSeen[v.Stored]=true
  }
  keeperSet:=map[string]bool{}
  for _,k:=range m.Keep{if filepath.Dir(k.Path)!=root||seen[k.Path]{return m,errors.New("Zachowywany plik jest na liście usuwania")};seen[k.Path]=true;keeperSet[k.Path]=true}

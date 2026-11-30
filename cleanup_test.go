@@ -9,6 +9,7 @@ func TestCleanupQuarantineUndo(t *testing.T){
  v:=stageCleanup(j,decoder(t),nil)
  if len(v.Errors)!=0||v.Done!=1{t.Fatal(v)}
  if _,e:=os.Stat(b);!os.IsNotExist(e){t.Fatal("not moved")}
+ if v,e:=os.ReadFile(filepath.Join(v.Batch,filepath.Base(b)));e!=nil||!bytes.Equal(v,original){t.Fatal("original filename or bytes lost",e)}
  if _,e:=os.Stat(a);e!=nil{t.Fatal("keeper lost")}
  r=scan([]string{root},decoder(t));if r.Count!=1{t.Fatal("quarantine scanned")}
  j.Batch=v.Batch
