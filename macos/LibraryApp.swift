@@ -177,7 +177,7 @@ func verifyCopyGate() throws {
     var unresolvedGroups:Int {(report?.groups ?? []).filter{g in g.category == .review && !g.tracks.contains{selection.contains($0.path)}}.count}
     var groups:[Group]{(report?.groups ?? []).filter{g in (!reviewsOnly || g.kind=="review") && (filter.isEmpty || g.tracks.contains{($0.displayTitle+" "+$0.artist+" "+$0.title+" "+$0.path).localizedCaseInsensitiveContains(filter)})}}
     func select(_ t:Track,in g:Group,value:Bool) {
-        if value {if g.kind=="exact" || g.kind=="quality" {for other in g.tracks {selection.remove(other.path)}};selection.insert(t.path)}
+        if value {if g.kind=="exact" || g.kind=="quality" || g.kind=="full" {for other in g.tracks {selection.remove(other.path)}};selection.insert(t.path)}
         else {selection.remove(t.path)}
     }
 }
@@ -272,7 +272,7 @@ func verifyCopyGate() throws {
                                         Text(t.artist+" – "+t.title).font(.headline)
                                     }.disabled(t.integrity != "verified" || m.busy)
                                     if g.recommended == t.path {
-                                        Text("Rekomendowana kopia • \(g.kind == "exact" ? "identyczne PCM, ranking metadanych i okładki" : g.kind == "quality" ? "porównanie próbek i głębi bitowej" : "brak dopasowania w R4")").font(.caption).foregroundStyle(.green)
+                                        Text("Rekomendowana kopia • \(g.kind == "exact" ? "identyczne PCM, ranking metadanych i okładki" : g.kind == "quality" ? "porównanie próbek i głębi bitowej" : g.kind == "full" ? "potwierdzony fragment PCM" : "brak dopasowania w R4")").font(.caption).foregroundStyle(.green)
                                     }
                                     Text("Punktacja metadanych: \(t.metadataScore)/11").font(.caption).foregroundStyle(.secondary)
                                     Text(t.path).font(.caption).textSelection(.enabled)
@@ -318,7 +318,7 @@ func verifyCopyGate() throws {
                 Text(m.status).font(.caption).textSelection(.enabled)
                 if let r=m.report,!r.errors.isEmpty{DisclosureGroup("Błędy skanowania"){ForEach(Array(r.errors.enumerated()),id:\.offset){_,e in Text(e).font(.caption)}}}
             }.frame(maxHeight:90)
-            Text("R4: dopasowanie PCM/tagi/ISRC. Różne nagrania wymagają decyzji ręcznej. Brak oceny autentycznego Hi-Res.").font(.caption).foregroundStyle(.secondary)
+            Text("R4: PCM, tagi, ISRC, porównanie głębi bitowej i dokładnych fragmentów brzegowych. Pozostałe przypadki: decyzja ręczna.").font(.caption).foregroundStyle(.secondary)
         }.padding(16).frame(minWidth:900,minHeight:580).confirmationDialog("Kopiowanie do MASTER",isPresented:$confirm){
             if m.omittedGroups > 0 {
                 Button("Kopiuj mimo pominiętych grup"){m.copy()}

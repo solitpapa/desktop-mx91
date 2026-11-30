@@ -187,7 +187,7 @@ func group(tracks []Track)[]Group{
   sort.SliceStable(ts,func(i,j int)bool{
    a,b:=ts[i],ts[j];if (a.Integrity=="verified")!=(b.Integrity=="verified"){return a.Integrity=="verified"}
    if a.Seconds!=b.Seconds{return a.Seconds>b.Seconds};if a.Bits!=b.Bits{return a.Bits>b.Bits};if a.Rate!=b.Rate{return a.Rate>b.Rate};if rank(a)!=rank(b){return rank(a)>rank(b)}
-   if a.CoverWidth!=b.CoverWidth{return a.CoverWidth>b.CoverWidth};return a.Path<b.Path
+   if uint64(a.CoverWidth)*uint64(a.CoverHeight)!=uint64(b.CoverWidth)*uint64(b.CoverHeight){return uint64(a.CoverWidth)*uint64(a.CoverHeight)>uint64(b.CoverWidth)*uint64(b.CoverHeight)};if a.Bitrate!=b.Bitrate{return a.Bitrate>b.Bitrate};return a.Path<b.Path
   })
   g:=Group{Tracks:ts,Kind:"review",Reason:"Różne dane audio lub brak weryfikacji. Wybierz właściwą wersję ręcznie."}
   same:=true;min,max:=ts[0].Seconds,ts[0].Seconds
@@ -227,7 +227,7 @@ func scan(roots []string,decoder string)Report{
    ts=append(ts,t);return nil
   });if e!=nil{r.Errors=append(r.Errors,e.Error())}
  }
- r.Groups=group(ts);return r
+ r.Groups=refineGroups(group(ts),decoder);return r
 }
 func safeName(s string)string{
  s=strings.Map(func(r rune)rune{if r=='/'||r=='\\'||r==':'||unicode.IsControl(r){return '-'};return r},s)
